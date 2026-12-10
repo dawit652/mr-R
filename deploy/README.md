@@ -72,9 +72,12 @@ Three settings in `proxy.env` say which site the proxy serves. Restart after cha
 
 | Setting | Default | What it is |
 |---|---|---|
-| `TARGET_ORIGIN` | `https://narobet.bet` | The site: scheme and host, no path. `/fetch?url=` only accepts URLs on it. |
-| `TARGET_HOME_PATH` | `/home` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
-| `TARGET_API_BASE` | `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://narobet.bet/api`); endpoints can't leave it. |
+| `TARGET_ORIGIN` | `https://pissbett1.com` | The site: scheme and host, no path. `/fetch?url=` only accepts URLs on it. |
+| `TARGET_HOME_PATH` | `/en/home` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
+| `TARGET_API_BASE` | `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://pissbett1.com/api`); endpoints can't leave it. |
+
+When the target changes, comment out the previous site's `CACHE_SPORTS_PREFIX` in `proxy.env` until
+step 3 below: a prefix that belonged to the old site could match an unrelated path on the new one.
 
 `WARMUP_URL` and `API_ORIGIN` from earlier versions stop the proxy at startup with a message naming
 their replacement - delete them from `proxy.env`. Saved cookies of the previous site are not put back
@@ -93,7 +96,9 @@ size and top-level shape (array length or object keys) - largest first, and prin
 lists every JSON answer, small ones included; `--wait-ms 20000` waits longer for data the page loads
 late. When nothing JSON shows up, its notes say whether the page gets its data another way (React
 Server Components data, or embedded in the HTML). Only GET endpoints under `TARGET_API_BASE` can be
-served.
+served. It also lists the page's WebSockets - how many messages each received, their size, and the
+shape of the largest: a site that pushes its data over a socket shows up there, and
+`GET /api/ws/messages` serves it (below).
 
 **2. Try it through the proxy** with that `curl` line, or with the end-to-end checks:
 
@@ -106,7 +111,7 @@ The proxy passes the endpoint's JSON through as it is; parsing it is up to the c
 **3. Give it a cache rule** in `proxy.env`, then restart:
 
 ```ini
-CACHE_SPORTS_PREFIX=/api/sports/fixtures    # the start of the endpoint's path, without the ?query
+CACHE_SPORTS_PREFIX=/api/<path>             # the start of the endpoint's path, without the ?query
 CACHE_SPORTS_TTL_MS=10000                   # reuse a response this long
 CACHE_SPORTS_STALE_MS=120000                # and serve it this much longer while upstream fails (X-Cache: STALE)
 ```
@@ -116,9 +121,68 @@ The prefix is compared with the `?endpoint=` path without its query string, so `
 lists the active rules under `cache.rules`, and a repeated call answers `X-Cache: HIT`. Endpoints
 without a rule are never cached; rules for more endpoints go in `CACHE_RULES` in `proxy.js`.
 
-### narobet.bet's endpoints
+### Data over a WebSocket: GET /api/ws/messages
 
-Found with discovery on 2026-12-10. Scheduled matches and match results come from the same endpoint,
+Some sites push their data over a WebSocket instead of answering API calls. The session page (the one
+on `TARGET_ORIGIN` + `TARGET_HOME_PATH`) keeps its sockets open like any visitor's browser, and the
+proxy records what they receive - through Chrome's DevTools, so nothing is injected into the page and
+nothing is sent on the sockets. Messages come through as the site sent them: JSON as `data`, other text
+as `text`, binary that isn't compressed text as `base64`; gzip/zlib payloads are decompressed first
+(also after a short flag byte, as pissbett1 sends them).
+
+```bash
+curl -s "127.0.0.1:8080/api/ws/messages"                            # everything kept so far, oldest first
+curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what came after #57 of session 3
+```
+
+```json
+{ "route": "direct", "sessionId": 3, "reset": false, "oldest": 1, "next": 61, "gap": false, "more": false,
+  "messages": [ { "seq": 58, "at": "2026-12-10T18:02:11.000Z", "socket": "wss://sp.pissbett1.com/uws-player", "data": { ... } },
+                { "seq": 59, "at": "...", "socket": "...", "event": "closed" } ] }
+```
+
+- Poll with the answer's `next` as `since=` and its `sessionId` as `session=`. The first messages after a
+  socket's `opened` entry are usually the full data; later ones are changes to merge into it - merging
+  is up to the caller, as with `/api/fetch`.
+- `reset: true`: the session page was rebuilt (every `SESSION_MAX_AGE_MIN`, after a challenge or a
+  crash, on `POST /session/refresh`), so its sockets started over: drop what you built and start again
+  from these messages.
+- `gap: true`: messages after your `since` were dropped to stay within `WS_BUFFER_MB` (20 MB per session
+  page by default) - what you rebuild is incomplete until the next session. Raise `WS_BUFFER_MB` or poll
+  more often.
+- `more: true`: there is more right now (`limit=`, default 1000, at most 10000 entries or about 8 MB per
+  answer); ask again with `next`.
+- `socket=<part of the address>` keeps only one socket's entries. Socket addresses never include their
+  query string, which may carry tokens.
+- Only what the session page subscribes to is recorded: to capture another page's data, point
+  `TARGET_HOME_PATH` at that page. No upstream call is made for this endpoint (except a session warmup
+  when there is none), so pacing, backoff and the cache don't apply to it. `GET /health` shows the open
+  sockets and message counts under `session.websocket`.
+
+### pissbett1.com's endpoints
+
+Looked at on 2026-12-10, with one load of `/en/home` in a browser. The site is not a Next.js app but a
+single-page app, and pissbett1.com itself has no `/api/` routes: its data comes from subdomains.
+
+| Host | What it serves |
+|---|---|
+| `sp.pissbett1.com` | The sportsbook. **Matches and odds only come over its WebSocket** `wss://sp.pissbett1.com/uws-player` - read them with `GET /api/ws/messages`. Its JSON GET endpoints: `/api/player/menu-structure` (sports, countries and leagues, about 115 KB) and `/api/player/markets-template?sportId=<id>` (market definitions). |
+| `api.pissbett1.com` | Site configuration (`/api/configs`, `/api/configs/ui?code=...`) and casino game lists |
+| `ts.pissbett1.com` | Translation files (`/public/en/*.json`) |
+
+Settings for it: `TARGET_API_BASE=https://sp.pissbett1.com`, so that
+`/api/fetch?endpoint=/api/player/menu-structure` works (a cache rule for it is optional - the menu
+changes rarely). The socket needs no setting: the home page opens it. From the site's JavaScript: its
+client subscribes with actions such as `subscribeToSports`, `subscribeToEvents` and
+`subscribeToUpcomingEvents`; replies carry `events`, `teams` and `menu` objects, later messages with
+`"action": "update"` carry changes, and large replies arrive gzip-compressed in binary frames. The home
+page subscribes to what it shows - its top events by league, with 1X2 odds. Check this against real
+messages before building on it.
+
+### Previous target: narobet.bet's endpoints
+
+Kept for switching back (`TARGET_ORIGIN=https://narobet.bet`, `TARGET_HOME_PATH=/home`,
+`CACHE_SPORTS_PREFIX=/api/sports/fixtures`). Found with discovery on 2026-12-10. Scheduled matches and match results come from the same endpoint,
 picked by `status`; both answer `{ fixtures: [...], pagination: { page, limit, total, totalPages } }`,
 and every fixture has `homeTeam`, `awayTeam`, `league`, `status`, `kickoffAt`, `homeScore`,
 `awayScore`, `minute` and `odds` (scores are `null` until kickoff).
@@ -149,6 +213,9 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 
 | Endpoint | What it tells you / does |
 |---|---|
+| `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
+| `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
+| `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
 | `GET /health` | Overall `status`: `ready`, `degraded` (circuit open, 403/429 backoff, or proxies all benched), `warming`, `down` |
 | `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |
 | `GET /session/status` | Cloudflare clearance present / expiry, last verified, session age, backoff state |
@@ -272,8 +339,8 @@ refreshes - unless you force one.
 
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
-node test.js --mock     # everything against a fake narobet.bet on 127.0.0.1:9911, no live network calls
-                        # (~4 min; also ports 18300-18325 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+node test.js --mock     # everything against a fake pissbett1.com on 127.0.0.1:9911, no live network calls
+                        # (~4 min; also ports 18300-18326 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
 node test.js --quick    # live, without the pacing checks

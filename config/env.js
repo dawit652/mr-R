@@ -94,21 +94,21 @@ export function loadConfig(env = process.env) {
     for (const [old, replacement] of [['WARMUP_URL', 'TARGET_ORIGIN and TARGET_HOME_PATH'], ['API_ORIGIN', 'TARGET_API_BASE']]) {
         if (raw(old) !== undefined) throw new ConfigError(`${old} is no longer used - set ${replacement} instead and remove ${old} (see proxy.env.example)`);
     }
-    const origin = httpUrl('TARGET_ORIGIN', 'https://narobet.bet');
+    const origin = httpUrl('TARGET_ORIGIN', 'https://pissbett1.com');
     if (origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password) {
-        throw new ConfigError(`TARGET_ORIGIN=${raw('TARGET_ORIGIN')} is invalid: expected scheme and host only, e.g. https://narobet.bet `
+        throw new ConfigError(`TARGET_ORIGIN=${raw('TARGET_ORIGIN')} is invalid: expected scheme and host only, e.g. https://pissbett1.com `
             + '(the page path goes in TARGET_HOME_PATH)');
     }
     const TARGET_ORIGIN = origin.origin;
-    const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? '/home';
+    const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? '/en/home';
     const homeUrl = /^\/(?!\/)[^\s\\]*$/.test(TARGET_HOME_PATH) ? new URL(TARGET_HOME_PATH, TARGET_ORIGIN) : null;
     if (homeUrl?.origin !== TARGET_ORIGIN) {
-        throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /home`);
+        throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /en/home`);
     }
     const apiBase = httpUrl('TARGET_API_BASE', TARGET_ORIGIN);
     if (apiBase.search || apiBase.hash || apiBase.username || apiBase.password) {
         throw new ConfigError(`TARGET_API_BASE=${raw('TARGET_API_BASE')} is invalid: expected scheme, host and optionally a path `
-            + '(e.g. https://narobet.bet/api), without a ?query, #fragment or credentials');
+            + '(e.g. https://pissbett1.com/api), without a ?query, #fragment or credentials');
     }
     const CACHE_SPORTS_PREFIX = raw('CACHE_SPORTS_PREFIX') ?? '';
     if (CACHE_SPORTS_PREFIX && !/^\/[^\s?#]*$/.test(CACHE_SPORTS_PREFIX)) {
@@ -166,6 +166,8 @@ export function loadConfig(env = process.env) {
         CACHE_SPORTS_PREFIX,
         CACHE_SPORTS_TTL_MS: number('CACHE_SPORTS_TTL_MS', 10_000, { min: 0 }),
         CACHE_SPORTS_STALE_MS: number('CACHE_SPORTS_STALE_MS', 2 * 60_000, { min: 0 }),
+        // WebSocket messages each session page keeps for GET /api/ws/messages (websocket.js); the oldest go first
+        WS_BUFFER_BYTES: number('WS_BUFFER_MB', 20, { min: 0, above: true }) * 1024 * 1024,
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),

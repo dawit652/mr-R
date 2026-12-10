@@ -1,5 +1,5 @@
 // Lists the JSON endpoints a page of the target loads, so you can pick the one to serve through
-// /api/fetch (deploy/README.md, "Changing target"):
+// /api/fetch, and the WebSockets it gets data over, which /api/ws/messages serves (deploy/README.md, "Changing target"):
 //
 //   node scripts/discover.js                   loads TARGET_ORIGIN + TARGET_HOME_PATH (from proxy.env) once in Chrome
 //   node scripts/discover.js --path /sports    another page of the site instead (e.g. where it shows results)
@@ -15,6 +15,7 @@ import puppeteer from 'puppeteer';
 import { config } from '../config/env.js';
 import { CookieStore, clearanceInfo, isExpired } from '../persist.js';
 import { cookieForHosts, endpointPathUnder, targetHosts } from '../target.js';
+import { SocketLog } from '../websocket.js';
 
 const { TARGET_ORIGIN, TARGET_HOME_URL, TARGET_API_BASE, CHROME_PATH, CHROME_EXTRA_ARGS, REQUEST_TIMEOUT_MS } = config;
 
@@ -86,10 +87,43 @@ async function waitForChallengeToClear(page, timeoutMs) {
     return false;
 }
 
-/** Loads the home page and collects the XHR/fetch answers over MIN_BYTES. */
+/** Records what the page's WebSockets receive, as proxy.js does for GET /api/ws/messages. */
+async function watchSockets(page) {
+    const socketLog = new SocketLog({ maxBytes: 64 * 1024 * 1024 });
+    const safely = (record) => (event) => {
+        try { record(event); } catch { /* one unreadable frame doesn't stop discovery */ }
+    };
+    const cdp = await page.createCDPSession();
+    cdp.on('Network.webSocketCreated', safely(({ requestId, url }) => socketLog.opened(requestId, url)));
+    cdp.on('Network.webSocketFrameReceived', safely(({ requestId, response }) => socketLog.received(requestId, response)));
+    cdp.on('Network.webSocketClosed', safely(({ requestId }) => socketLog.closed(requestId)));
+    await cdp.send('Network.enable');
+    return socketLog;
+}
+
+/** Each socket address: connections, messages received, their size, and the shape of the largest JSON one. */
+function describeSockets(socketLog) {
+    const byUrl = new Map();
+    for (const s of socketLog.sockets.values()) {
+        const d = byUrl.get(s.url) ?? { url: s.url, connections: 0, messages: 0, bytes: 0, largest: null };
+        d.connections++;
+        d.messages += s.messages;
+        d.bytes += s.bytes;
+        byUrl.set(s.url, d);
+    }
+    for (const d of byUrl.values()) {
+        const largest = socketLog.entries.filter((e) => e.socket === d.url && e.kind === 'json')
+            .reduce((max, e) => (!max || e.body.length > max.body.length ? e : max), null);
+        if (largest) d.largest = { bytes: Buffer.byteLength(largest.body), shape: shapeOf(JSON.parse(largest.body)) };
+    }
+    return [...byUrl.values()].sort((a, b) => b.bytes - a.bytes);
+}
+
+/** Loads the home page and collects the XHR/fetch answers over MIN_BYTES and what its WebSockets receive. */
 async function discover(browser) {
     const page = await browser.newPage();
     await page.setUserAgent((await browser.userAgent()).replace('HeadlessChrome', 'Chrome')); // as proxy.js
+    const socketLog = await watchSockets(page);
     const cookies = savedCookies();
     if (cookies.length) {
         await browser.defaultBrowserContext().setCookie(...cookies);
@@ -166,6 +200,7 @@ async function discover(browser) {
         page: { status: response?.status() ?? null, title, challenge },
         candidates: described.filter((a) => a.json).map(strip),
         otherLarge: described.filter((a) => !a.json).map(strip),
+        sockets: describeSockets(socketLog),
         embedded,
     };
 }
@@ -174,11 +209,14 @@ async function discover(browser) {
 // Report
 // ---------------------------------------------------------------------------
 
-function report({ candidates, otherLarge, embedded }) {
+function report({ candidates, otherLarge, sockets, embedded }) {
     const indent = ' '.repeat(22);
+    const socketData = sockets.some((s) => s.messages > 0);
     say('');
     if (!candidates.length) {
-        say(`No JSON answers over ${kb(MIN_BYTES)}. Try --min-kb 5, or --wait-ms 20000 if the page loads its data late.`);
+        say(socketData
+            ? `No XHR/fetch JSON answers over ${kb(MIN_BYTES)} - the page gets its data over a WebSocket (below).`
+            : `No JSON answers over ${kb(MIN_BYTES)}. Try --min-kb 5, or --wait-ms 20000 if the page loads its data late.`);
     } else {
         say(`${candidates.length} candidate endpoint(s), largest first:`);
         say('');
@@ -200,6 +238,14 @@ function report({ candidates, otherLarge, embedded }) {
             say('  text/x-component is React Server Components data: the page may get its content this way rather than from a JSON API.');
         }
     }
+    if (sockets.length) {
+        say('');
+        say('WebSockets - what the page received over them (GET /api/ws/messages serves what the session page receives):');
+        for (const s of sockets) {
+            say(`  ${s.url}   ${s.connections > 1 ? `${s.connections} connections, ` : ''}${s.messages} messages, ${kb(s.bytes)}`);
+            if (s.largest) say(`${indent}largest message ${kb(s.largest.bytes)}: ${s.largest.shape}`);
+        }
+    }
     if (Math.max(embedded.nextData, embedded.flight) > MIN_BYTES) {
         say('');
         say(`The page's HTML itself carries ${kb(Math.max(embedded.nextData, embedded.flight))} of data `
@@ -212,6 +258,11 @@ function report({ candidates, otherLarge, embedded }) {
         say('Next (deploy/README.md, "Changing target"): try it through the running proxy, then give it a cache rule:');
         say(`  curl "http://127.0.0.1:${config.PORT}/api/fetch?endpoint=${encodeURIComponent(first.endpoint)}"${config.PROXY_TOKEN ? ' -H "X-Proxy-Token: <token>"' : ''}`);
         say(`  CACHE_SPORTS_PREFIX=${first.endpoint.split('?')[0]}   (in proxy.env; the path without the query)`);
+    }
+    if (socketData) {
+        say('');
+        say('Next for the socket data: read it through the running proxy (pass "next" and "sessionId" back to continue):');
+        say(`  curl "http://127.0.0.1:${config.PORT}/api/ws/messages?limit=20"${config.PROXY_TOKEN ? ' -H "X-Proxy-Token: <token>"' : ''}`);
     }
 }
 

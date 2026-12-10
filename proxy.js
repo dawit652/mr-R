@@ -13,6 +13,7 @@ import { Telemetry } from './telemetry.js';
 import { BlockBackoff } from './session.js';
 import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js';
 import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
+import { SocketLog } from './websocket.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -449,6 +450,29 @@ function warnIfApiBaseUnseen() {
         + 'If its API lives elsewhere, set TARGET_API_BASE (details: GET /api/observed, node scripts/discover.js).');
 }
 
+/**
+ * Records what the page's own WebSockets receive, for GET /api/ws/messages - through a DevTools session of its
+ * own, so nothing is injected into the page and nothing is sent on the sockets.
+ */
+async function watchSockets(page, socketLog) {
+    const safely = (record) => (event) => {
+        try {
+            record(event);
+        } catch (err) {
+            logEvery(60_000, 'ws-record', logWarn, `[session] could not record a WebSocket message: ${err.message}`);
+        }
+    };
+    try {
+        const cdp = await page.createCDPSession();
+        cdp.on('Network.webSocketCreated', safely(({ requestId, url }) => socketLog.opened(requestId, url)));
+        cdp.on('Network.webSocketFrameReceived', safely(({ requestId, response }) => socketLog.received(requestId, response)));
+        cdp.on('Network.webSocketClosed', safely(({ requestId }) => socketLog.closed(requestId)));
+        await cdp.send('Network.enable');
+    } catch (err) {
+        logWarn(`[session] not recording this page's WebSocket messages: ${err.message}`);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sessions: one long-lived page on TARGET_HOME_URL per route. API calls run inside it, so they carry the
 // site's origin, cookies and request style. Rebuilt blue/green - the old page keeps serving until the
@@ -491,12 +515,13 @@ async function createSession(route, browser) {
     const page = await context.newPage();
     const session = {
         id: ++sessionSeq, route, page, browser, createdAt: Date.now(), lastVerifiedAt: 0, challengeSolved: false,
-        inflight: 0, dead: false, retired: false,
+        inflight: 0, dead: false, retired: false, socketLog: new SocketLog({ maxBytes: config.WS_BUFFER_BYTES }),
     };
     try {
         if (route.proxy?.username) await page.authenticate({ username: route.proxy.username, password: route.proxy.password });
         await page.setUserAgent(pool.userAgent);
         watchApiTraffic(page);
+        await watchSockets(page, session.socketLog); // before the page loads, so its sockets are seen from the start
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
         page.on('close', () => markSessionBroken(session, 'page closed'));
         const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
@@ -1284,6 +1309,7 @@ app.get('/health', (req, res) => {
             cookieNames: primary.cookies.map((c) => c.name),
             observedApiCalls: pool.observed.size,
             apiBaseSeen: apiBaseSeen(),
+            websocket: s ? s.socketLog.summary() : null,
         },
         upstream: {
             circuit: breaker.state,
@@ -1479,7 +1505,39 @@ app.get('/api/observed', (req, res) => {
     });
 });
 
-// Legacy: GET /fetch?url=https://narobet.bet/home  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
+/** A whole-number query parameter: `fallback` when absent, NaN when not a number in min..max. */
+function intParam(value, { min, max, fallback }) {
+    if (value === undefined || value === '') return fallback;
+    if (typeof value !== 'string' || !/^\d{1,15}$/.test(value)) return NaN;
+    const n = Number(value);
+    return n >= min && n <= max ? n : NaN;
+}
+
+// GET /api/ws/messages?since=<next>&session=<sessionId>   -> what the session page's own WebSockets received,
+// oldest first, as the site sent it (decompressed). Pass the answer's `next` and `sessionId` back to continue;
+// `reset: true` means a new session page, whose messages start over (rebuild your state from them).
+app.get('/api/ws/messages', async (req, res) => {
+    const since = intParam(req.query.since, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+    const limit = intParam(req.query.limit, { min: 1, max: 10_000, fallback: 1000 });
+    const sessionId = intParam(req.query.session, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: null });
+    if ([since, limit, sessionId].some(Number.isNaN)) {
+        return res.status(400).json({ error: 'since and session must be whole numbers (next and sessionId of the previous answer); limit 1-10000' });
+    }
+    const route = primaryRoute();
+    let session;
+    try {
+        session = await getSession(route);
+    } catch (err) {
+        return sendError(res, err);
+    }
+    const { socketLog } = session;
+    const reset = (sessionId !== null && sessionId !== session.id) || since > socketLog.seq;
+    const page = socketLog.read({ since: reset ? 0 : since, limit, socket: typeof req.query.socket === 'string' ? req.query.socket : '' });
+    res.type('application/json').send(`{"route":${JSON.stringify(route.label)},"sessionId":${session.id},"reset":${reset},`
+        + `"oldest":${page.oldest},"next":${page.next},"gap":${page.gap},"more":${page.more},"messages":${page.json}}`);
+});
+
+// Legacy: GET /fetch?url=https://pissbett1.com/en/home  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
 app.get('/fetch', async (req, res) => {
     const targetUrl = req.query.url;
     if (!targetUrl || typeof targetUrl !== 'string') return res.status(400).json({ error: 'Missing ?url= parameter' });
@@ -1539,6 +1597,7 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`PROXY READY on http://${HOST}:${PORT}${SUPERVISED ? ' (supervised by start.js)' : ''}`);
     log(`[target] sessions load ${TARGET_HOME_URL}; /api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
+    log("  GET /api/ws/messages?since=0   (what the session page's WebSockets receive)");
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);

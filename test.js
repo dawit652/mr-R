@@ -5,8 +5,8 @@
 //   node test.js /api/...       live: check these endpoints (default: the JSON calls under TARGET_API_BASE that the
 //                               site made during warmup, from /api/observed)
 //   node test.js --quick        live: skip the pacing checks (they make about 30 extra upstream calls)
-//   node test.js --mock         (or TARGET_MODE=mock) no live network calls: starts a fake narobet.bet on 127.0.0.1:9911
-//                               (MOCK_SITE_PORT), a cross-origin API and forward proxies, plus its own proxy.js instances on
+//   node test.js --mock         (or TARGET_MODE=mock) no live network calls: starts a fake pissbett1.com on 127.0.0.1:9911
+//                               (MOCK_SITE_PORT) with its WebSocket match feed, a cross-origin API and forward proxies, plus its own proxy.js instances on
 //                               spare ports (from MOCK_PORT_BASE, 18300), and runs every check - including the ones that need
 //                               control over upstream: proxy benching, the 403 backoff sequence, cookies across restarts.
 //   node test.js --discover     runs scripts/discover.js against the live target and prints the candidate endpoints;
@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PAGE_CALLS, startMockUpstream } from './test/support/mock-upstream.js';
+import { PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream } from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -28,8 +28,10 @@ const DISCOVER = ARGS.includes('--discover');
 const QUICK = ARGS.includes('--quick');
 const CLIENT_TIMEOUT_MS = 60_000; // longer than the proxy's own 45s so we see its 504, not ours
 
-// The fake site's API (test/support/mock-upstream.js) has narobet.bet's fixtures endpoint: scheduled matches,
-// and results with status=FINISHED. Mock instances give it a cache rule (CACHE_SPORTS_PREFIX), as proxy.env does.
+// The fake site (test/support/mock-upstream.js) loads its page at the default TARGET_HOME_PATH, and its API has a
+// stand-in match list: scheduled matches, and results with status=FINISHED. Mock instances give it a cache rule
+// (CACHE_SPORTS_PREFIX), as proxy.env will once the real endpoint is known.
+const MOCK_HOME_PATH = '/en/home';
 const MOCK_FIXTURES = '/api/sports/fixtures?status=SCHEDULED&limit=20&date=2026-12-10&sportSlug=football';
 const MOCK_RESULTS = '/api/sports/fixtures?status=FINISHED&limit=20&date=2026-12-09&sportSlug=football';
 const MOCK_CASES = [MOCK_FIXTURES, MOCK_RESULTS, '/api/sports/live'];
@@ -212,6 +214,21 @@ async function checkOperationalEndpoints(c) {
     check(denied.status === 403, `admin action without the X-Proxy-Admin header -> ${denied.status} (expected 403)`);
 }
 
+async function checkSocketMessages(c) {
+    section("WebSocket messages the session page received (/api/ws/messages)");
+    const r = await c.get('/api/ws/messages?limit=500');
+    if (!check(r.status === 200 && Array.isArray(r.body?.messages),
+        `/api/ws/messages -> ${r.status}: ${r.body?.messages?.length ?? 0} entries of session #${r.body?.sessionId ?? '-'}`)) return printFailure(r);
+    const sockets = [...new Set(r.body.messages.map((m) => m.socket))];
+    note(sockets.length ? `sockets: ${sockets.join(', ')}` : 'nothing received over a WebSocket (the site may not use one)');
+    const largest = r.body.messages.filter((m) => m.data !== undefined)
+        .reduce((max, m) => { const size = JSON.stringify(m.data).length; return !max || size > max.size ? { m, size } : max; }, null);
+    if (largest) {
+        note(`largest message: #${largest.m.seq}, ${(largest.size / 1024).toFixed(1)} KB`);
+        printStructure(largest.m.data);
+    }
+}
+
 const stdDev = (values) => {
     const mean = values.reduce((a, b) => a + b, 0) / values.length;
     return Math.sqrt(values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length);
@@ -296,6 +313,7 @@ async function runLive() {
     await checkErrors(c);
     await checkLegacy(c, process.env.LEGACY_URL || health.target.homeUrl);
     await checkOperationalEndpoints(c);
+    await checkSocketMessages(c);
 
     if (QUICK) {
         skip('pacing checks skipped (--quick)');
@@ -321,7 +339,7 @@ async function runDiscoverLive() {
 }
 
 // ---------------------------------------------------------------------------
-// Mock: a fake narobet.bet, own proxy instances - no live network calls
+// Mock: a fake pissbett1.com, own proxy instances - no live network calls
 // ---------------------------------------------------------------------------
 
 async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl }) {
@@ -329,7 +347,7 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
     const proxy = launch('pacing', ports.instances[0], { ...direct, REQUEST_JITTER_MS: '100-600', REQUEST_MIN_INTERVAL_MS: '300' });
     const c = client(proxy.url);
     const health = await waitForReady(c);
-    if (!check(Boolean(health), 'proxy warmed up against the fake narobet.bet')) return proxy.kill();
+    if (!check(Boolean(health), 'proxy warmed up against the fake pissbett1.com')) return proxy.kill();
     check(health.target?.homeUrl === homeUrl && health.target?.apiBase === direct.TARGET_ORIGIN,
         `/health target: sessions load ${health.target?.homeUrl}, API base ${health.target?.apiBase}`);
     await checkEndpoints(c, MOCK_CASES);
@@ -355,6 +373,49 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
     await checkTokenBucket(c, Array.from({ length: 20 }, (_, i) => `/api/plain/?n=${i}`));
     const hits = Array.from({ length: 20 }, (_, i) => upstream.hits(`/api/plain/?n=${i}`));
     check(hits.every((n) => n === 1), 'each of the 20 calls reached the mock API exactly once');
+    proxy.kill();
+}
+
+async function mockSocketMessages({ upstream, launch, direct, ports }) {
+    console.log("\n===== mock: the session page's WebSocket messages (/api/ws/messages) =====");
+    const proxy = launch('websocket', ports.instances[5], { ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0' });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
+    const socketUrl = `${direct.TARGET_ORIGIN.replace(/^http/, 'ws')}${SOCKET_PATH}`;
+    let first = null;
+    for (const until = Date.now() + 15_000; Date.now() < until;) { // the socket opens once the page has loaded
+        first = await c.get('/api/ws/messages');
+        if (first.body?.messages?.some((m) => m.data?.events)) break;
+        await sleep(300);
+    }
+    const msgs = first.body?.messages ?? [];
+    check(first.status === 200 && msgs[0]?.seq === 1 && msgs[0]?.event === 'opened' && msgs[0]?.socket === socketUrl,
+        `#1: ${msgs[0]?.socket} ${msgs[0]?.event}`);
+    check(!JSON.stringify(first.body).includes('mock-secret'), "the socket's query string (with its token) is not passed on");
+    const events = Object.keys(msgs.find((m) => m.data?.events)?.data?.events ?? {}).length;
+    check(events === SOCKET_EVENTS, `the gzip-compressed match list (binary frame after flag byte 1) comes through as JSON: ${events} events`);
+    check(msgs.some((m) => m.data?.action === 'hello') && msgs.some((m) => m.data?.wsUuid),
+        'a binary frame with flag byte 0 and plain text frames come through as JSON too');
+
+    const { sessionId, next } = first.body;
+    await sleep(1000);
+    const later = await c.get(`/api/ws/messages?since=${next}&session=${sessionId}`);
+    const updates = later.body?.messages ?? [];
+    check(later.status === 200 && !later.body.reset && !later.body.gap && updates.length >= 2 && updates[0].seq === next + 1
+        && updates.every((m) => m.data?.action === 'update'), `since=${next}: ${updates.length} newer updates (#${updates[0]?.seq}-#${updates.at(-1)?.seq}), next ${later.body?.next}`);
+    const reset = await c.get(`/api/ws/messages?since=${later.body?.next}&session=${sessionId + 1000}`);
+    check(reset.body?.reset === true && reset.body.messages?.[0]?.seq === 1,
+        `another session= -> reset: ${reset.body?.reset}, messages from #${reset.body?.messages?.[0]?.seq} again`);
+    const one = await c.get('/api/ws/messages?limit=1');
+    check(one.body?.messages?.length === 1 && one.body.next === 1 && one.body.more === true, `limit=1 -> 1 entry, next ${one.body?.next}, more: ${one.body?.more}`);
+    const filtered = await c.get('/api/ws/messages?socket=no-such-socket');
+    check(filtered.status === 200 && filtered.body.messages.length === 0 && filtered.body.next > 0,
+        `socket=no-such-socket -> no entries, cursor moved on to ${filtered.body?.next}`);
+    const bad = await Promise.all(['since=-1', 'limit=0', 'session=x'].map((q) => c.get(`/api/ws/messages?${q}`)));
+    check(bad.every((r) => r.status === 400), `invalid since / limit / session -> ${bad.map((r) => r.status).join(', ')} (expected 400)`);
+    const ws = (await c.json('/health')).session?.websocket;
+    check(Boolean(ws?.open?.includes(socketUrl)) && ws.messages > 3 && upstream.state.socketConnections >= 1,
+        `/health: socket open, ${ws?.messages} messages recorded, ${ws?.bufferMb} MB kept`);
     proxy.kill();
 }
 
@@ -449,8 +510,8 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     upstream.setProxyMode(0, 'dead');
     const proxy = launch('pool', ports.instances[2], {
         // A name, because Chrome never sends 127.0.0.1 through a proxy; mapped so "direct" reaches the fake site too.
-        TARGET_ORIGIN: `http://narobet.test:${ports.site}`, TARGET_HOME_PATH: '/home', CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX,
-        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP narobet.test 127.0.0.1',
+        TARGET_ORIGIN: `http://pissbett1.test:${ports.site}`, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX,
+        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP pissbett1.test 127.0.0.1',
         PROXY_MODE: 'round-robin', PROXY_FILE: proxyFile, PROXY_FAIL_THRESHOLD: '2', PROXY_BENCH_MINUTES: '0.5',
         REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WATCHDOG_INTERVAL_MS: '1000',
     });
@@ -590,7 +651,7 @@ async function mockPersistence({ upstream, launch, direct, ports, tmp }) {
 async function mockDiscovery({ ports, tmp }) {
     console.log('\n===== mock: scripts/discover.js against the fake site =====');
     const run = await runDiscover(['--json', '--wait-ms', '1500'], {
-        TARGET_ORIGIN: `http://127.0.0.1:${ports.site}`, TARGET_HOME_PATH: '/home',
+        TARGET_ORIGIN: `http://127.0.0.1:${ports.site}`, TARGET_HOME_PATH: MOCK_HOME_PATH,
         STATE_DIR: path.join(tmp, 'discover'), PROXY_ENV_FILE: path.join(tmp, 'no-such.env'),
     });
     let result = null;
@@ -604,16 +665,19 @@ async function mockDiscovery({ ports, tmp }) {
     `the large JSON endpoint is listed: ${big ? `${big.method} ${big.path}, ${(big.bytes / 1024).toFixed(1)} KB, ${big.shape}` : 'missing'}`);
     check(!listed(liveCall), `the small ${liveCall} answer (under 20 KB) is left out`);
     check(result.page?.challenge === true, 'the challenge was waited out before listening');
+    const socket = (result.sockets ?? []).find((s) => s.url === `ws://127.0.0.1:${ports.site}${SOCKET_PATH}`);
+    check(Boolean(socket) && socket.messages >= 3 && new RegExp(`events: object\\(${SOCKET_EVENTS}\\)`).test(socket.largest?.shape ?? ''),
+        `the WebSocket is listed: ${socket ? `${socket.url}, ${socket.messages} messages, largest ${socket.largest?.shape}` : 'missing'}`);
 }
 
 async function runMock() {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-z1-test-'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-p-test-'));
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26],
     };
-    console.log(`Mock run: fake narobet.bet on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
+    console.log(`Mock run: fake pissbett1.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
     console.log(`Logs and state: ${tmp}`);
     let upstream;
@@ -630,10 +694,10 @@ async function runMock() {
         return proc;
     };
     const siteOrigin = `http://127.0.0.1:${ports.site}`;
-    const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: '/home', CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
-    const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}/home` };
+    const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
+    const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = DISCOVER ? [mockDiscovery]
-        : [mockBasicsAndPacing, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery];
+        : [mockBasicsAndPacing, mockSocketMessages, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery];
     try {
         for (const scenario of scenarios) {
             try {

@@ -1,12 +1,16 @@
-// Fake narobet.bet for `node test.js --mock` (no live network calls): a Next.js-style site whose /home page
+// Fake pissbett1.com for `node test.js --mock` (no live network calls): a Next.js-style site whose /en/home page
 // loads JSON from its own /api/ routes, behind a Cloudflare-style challenge; the same API on a second port
 // (cross-origin, for TARGET_API_BASE on another host); and HTTP forward proxies (Basic auth) - each switchable
-// into failure modes, with counters the checks read. The fixtures API has the shape of narobet.bet's:
+// into failure modes, with counters the checks read. pissbett1.com's real sports endpoint isn't identified yet
+// (node scripts/discover.js), so the match list is a stand-in that only has to be JSON the proxy passes through:
 // /api/sports/fixtures?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures, pagination }.
+// Like the real site, the page also gets matches over a WebSocket (SOCKET_PATH, as wss://sp.pissbett1.com/uws-player).
 import http from 'node:http';
+import { createHash } from 'node:crypto';
+import zlib from 'node:zlib';
 
-// What /home fetches, like the real one: a large fixture list (over the 20 KB scripts/discover.js lists by
-// default) and the small live list.
+// What the home page fetches: a large match list (over the 20 KB scripts/discover.js lists by default)
+// and a small live list.
 export const PAGE_CALLS = ['/api/sports/fixtures?status=SCHEDULED&limit=500&date=2026-12-10&sportSlug=football', '/api/sports/live'];
 
 const TOTAL_FIXTURES = 250;
@@ -27,6 +31,22 @@ const fixture = (i, status) => ({
 
 const hasClearance = (req) => /(^|;\s*)cf_clearance=/.test(req.headers.cookie || '');
 
+// The socket the page opens (its query string carries a token, which the proxy must not pass on), and what it
+// sends: a text greeting; the match list gzip-compressed in a binary frame after a flag byte (1 = gzip follows,
+// 0 = UTF-8), as pissbett1 does; a flag-0 binary frame; then a small text update every SOCKET_UPDATE_MS.
+export const SOCKET_PATH = '/uws-player';
+export const SOCKET_QUERY = '?compress=1&token=mock-secret';
+export const SOCKET_EVENTS = 120;
+const SOCKET_UPDATE_MS = 300;
+
+function wsFrame(opcode, payload) {
+    const n = payload.length;
+    const head = n < 126 ? Buffer.from([0x80 | opcode, n])
+        : n < 65_536 ? Buffer.from([0x80 | opcode, 126, n >> 8, n & 0xff])
+            : Buffer.concat([Buffer.from([0x80 | opcode, 127]), (() => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; })()]);
+    return Buffer.concat([head, payload]);
+}
+
 export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], proxyAuth = 'user:pass' }) {
     const state = {
         apiMode: 'ok',         // ok | block403 | block429
@@ -35,9 +55,34 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         withClearance: {},     // "path?query" -> API calls that carried the cf_clearance cookie
         apiPortRequests: 0,    // API calls that came to the cross-origin port
         challengeServes: 0,    // times a page answered with its challenge (no cf_clearance cookie)
+        socketConnections: 0,  // WebSockets the pages opened
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
     };
     const servers = [];
+    const upgraded = new Set(); // open WebSocket connections, closed with the servers
+
+    function acceptSocket(req, socket) {
+        const key = req.headers['sec-websocket-key'];
+        if (!key || new URL(req.url, 'http://x').pathname !== SOCKET_PATH) return socket.destroy();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        const id = ++state.socketConnections;
+        upgraded.add(socket);
+        const send = (opcode, payload) => { if (!socket.destroyed) socket.write(wsFrame(opcode, payload)); };
+        const events = Object.fromEntries(Array.from({ length: SOCKET_EVENTS }, (_, i) => [`event-${i}`, fixture(i, 'SCHEDULED')]));
+        send(1, Buffer.from(JSON.stringify({ wsUuid: `mock-${id}` })));
+        send(2, Buffer.concat([Buffer.from([1]), zlib.gzipSync(JSON.stringify({ action: 'subscribeToUpcomingEvents', requestId: 'mock-1', events, total: SOCKET_EVENTS }))]));
+        send(2, Buffer.concat([Buffer.from([0]), Buffer.from(JSON.stringify({ action: 'hello', flag: 0 }))]));
+        let n = 0;
+        const timer = setInterval(() => send(1, Buffer.from(JSON.stringify({ action: 'update', n: ++n, events: { 'event-0': { minute: n } } }))), SOCKET_UPDATE_MS);
+        const gone = () => {
+            clearInterval(timer);
+            upgraded.delete(socket);
+        };
+        socket.on('data', () => {}); // the page's own (masked) frames: subscriptions, close - not needed here
+        socket.on('close', gone);
+        socket.on('error', gone);
+    }
 
     // The API. CORS for any origin, without credentials (cross-origin calls must not send cookies).
     function serveApi(req, res, url) {
@@ -68,8 +113,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     }
 
     // The site. Without cf_clearance every page shows "Just a moment..." which sets the cookie and reloads, like
-    // Cloudflare. With it, /home is a Next.js-style page that fetches its data from /api/ on the same origin.
-    servers.push([sitePort, http.createServer((req, res) => {
+    // Cloudflare. With it, every page (e.g. /en/home) is Next.js-style and fetches its data from /api/ on the same origin.
+    const site = http.createServer((req, res) => {
         const url = new URL(req.url, 'http://x');
         if (url.pathname.startsWith('/api/')) return serveApi(req, res, url);
         if (url.pathname === '/favicon.ico') {
@@ -80,13 +125,18 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         if (!cleared) state.challengeServes++;
         res.writeHead(200, { 'content-type': 'text/html' });
         res.end(cleared
-            ? `<!DOCTYPE html><html><head><title>Narobet (mock)</title></head><body><div id="__next">Sports</div>
+            ? `<!DOCTYPE html><html><head><title>Pissbett1 (mock)</title></head><body><div id="__next">Sports</div>
                <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}},"page":"${url.pathname}","buildId":"mock"}</script>
-               <script>${PAGE_CALLS.map((call) => `fetch('${call}').catch(() => {});`).join(' ')}</script></body></html>`
+               <script>${PAGE_CALLS.map((call) => `fetch('${call}').catch(() => {});`).join(' ')}
+                 const ws = new WebSocket('ws://' + location.host + '${SOCKET_PATH}${SOCKET_QUERY}');
+                 ws.binaryType = 'arraybuffer';
+                 ws.onopen = () => ws.send(JSON.stringify({ action: 'subscribeToUpcomingEvents', requestId: 'mock-1' }));</script></body></html>`
             : `<html><head><title>Just a moment...</title></head><body><script>
                  setTimeout(() => { document.cookie = 'cf_clearance=mock' + Date.now() + '; path=/; max-age=86400'; location.reload(); }, 1000);
                </script></body></html>`);
-    })]);
+    });
+    site.on('upgrade', acceptSocket);
+    servers.push([sitePort, site]);
 
     // The same API on another port: a different origin from the site.
     servers.push([apiPort, http.createServer((req, res) => {
@@ -94,7 +144,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         serveApi(req, res, new URL(req.url, 'http://x'));
     })]);
 
-    // Forward proxies for plain http:// targets. Every hostname maps to 127.0.0.1 (e.g. narobet.test).
+    // Forward proxies for plain http:// targets. Every hostname maps to 127.0.0.1 (e.g. pissbett1.test).
     const expectedAuth = `Basic ${Buffer.from(proxyAuth).toString('base64')}`;
     for (const proxy of state.proxies) {
         servers.push([proxy.port, http.createServer((req, res) => {
@@ -143,9 +193,12 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         hits: (key) => state.hits[key] || 0,
         times: (key) => state.hitTimes[key] || [],
         withClearance: (key) => state.withClearance[key] || 0,
-        close: () => Promise.all(servers.map(([, server]) => new Promise((resolve) => {
-            server.closeAllConnections?.();
-            server.close(() => resolve());
-        }))),
+        close: () => {
+            for (const socket of upgraded) socket.destroy();
+            return Promise.all(servers.map(([, server]) => new Promise((resolve) => {
+                server.closeAllConnections?.();
+                server.close(() => resolve());
+            })));
+        },
     };
 }

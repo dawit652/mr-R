@@ -18,11 +18,12 @@ test('defaults match the documented values', () => {
     assert.equal(c.BLOCK_WARN_PCT, 5);
     assert.equal(c.BLOCK_WARN_WINDOW_MS, 5 * 60_000);
     assert.equal(c.COOKIE_SAVE_INTERVAL_MS, 10 * 60_000);
-    assert.equal(c.TARGET_ORIGIN, 'https://narobet.bet');
-    assert.equal(c.TARGET_HOME_PATH, '/home');
-    assert.equal(c.TARGET_HOME_URL, 'https://narobet.bet/home');
-    assert.equal(c.TARGET_API_BASE, 'https://narobet.bet');
+    assert.equal(c.TARGET_ORIGIN, 'https://pissbett1.com');
+    assert.equal(c.TARGET_HOME_PATH, '/en/home');
+    assert.equal(c.TARGET_HOME_URL, 'https://pissbett1.com/en/home');
+    assert.equal(c.TARGET_API_BASE, 'https://pissbett1.com');
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
+    assert.equal(c.WS_BUFFER_BYTES, 20 * 1024 * 1024);
     assert.equal(c.COOKIES_FILE, path.join(ROOT, '.proxy-state', 'cookies.json'));
     assert.equal(c.PROXY_FILE, path.join(ROOT, 'proxies.txt'));
 });
@@ -41,7 +42,7 @@ test('invalid values are rejected with the setting name in the message', () => {
         { REQUEST_JITTER_MS: '2000-500' }, { REQUEST_JITTER_MS: 'lots' }, { REQUEST_MIN_INTERVAL_MS: '-1' },
         { PROXY_MODE: 'sometimes' }, { PORT: '0' }, { PORT: '70000' }, { PORT: '80.5' },
         { BLOCK_BACKOFF_STEPS_MS: '5000,x' }, { PROXY_BENCH_MINUTES: '0' }, { PROXY_WARM_ON_START: 'maybe' },
-        { TARGET_ORIGIN: 'ftp://x' }, { HOST: '0.0.0.0' },
+        { TARGET_ORIGIN: 'ftp://x' }, { HOST: '0.0.0.0' }, { WS_BUFFER_MB: '0' },
     ];
     for (const env of bad) {
         const name = Object.keys(env)[0];
@@ -68,9 +69,9 @@ test('target settings: the API base follows TARGET_ORIGIN; the home URL joins or
 
 test('target settings that would point somewhere unintended are rejected', () => {
     const bad = [
-        { TARGET_ORIGIN: 'https://narobet.bet/home' }, { TARGET_ORIGIN: 'https://narobet.bet/?x=1' }, { TARGET_ORIGIN: 'not a url' },
-        { TARGET_HOME_PATH: 'home' }, { TARGET_HOME_PATH: '//evil.example/x' }, { TARGET_HOME_PATH: '/\\evil.example' },
-        { TARGET_API_BASE: 'https://narobet.bet/api?x=1' }, { TARGET_API_BASE: 'ftp://narobet.bet' },
+        { TARGET_ORIGIN: 'https://pissbett1.com/en/home' }, { TARGET_ORIGIN: 'https://pissbett1.com/?x=1' }, { TARGET_ORIGIN: 'not a url' },
+        { TARGET_HOME_PATH: 'en/home' }, { TARGET_HOME_PATH: '//evil.example/x' }, { TARGET_HOME_PATH: '/\\evil.example' },
+        { TARGET_API_BASE: 'https://pissbett1.com/api?x=1' }, { TARGET_API_BASE: 'ftp://pissbett1.com' },
         { CACHE_SPORTS_PREFIX: 'api/sports' }, { CACHE_SPORTS_PREFIX: '/api/sports?locale=en' }, { CACHE_SPORTS_TTL_MS: '-1' },
     ];
     for (const env of bad) {
