@@ -49,6 +49,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KB`;
 const JSON_TYPE = /^application\/(?:[\w.+-]+\+)?json\b/i;
 const isChallengeTitle = (title) => /just a moment|attention required|checking your browser/i.test(title || ''); // as proxy.js
+// As proxy.js: pages that keep connections open never go network-idle, so this waits at most 10s for it.
+const settle = (page) => page.waitForNetworkIdle({ idleTime: 500, concurrency: 2, timeout: 10_000 }).catch(() => {});
 
 // ---------------------------------------------------------------------------
 // Shape of a JSON answer: array length, or object keys
@@ -161,7 +163,7 @@ async function discover(browser) {
 
     let response;
     try {
-        response = await page.goto(PAGE_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
+        response = await page.goto(PAGE_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
     } catch (err) {
         throw new Error(`could not load ${PAGE_URL}: ${err.message}`);
     }
@@ -169,8 +171,8 @@ async function discover(browser) {
     if (challenge) {
         say('  challenge page shown - waiting up to 30s for it to clear');
         if (!(await waitForChallengeToClear(page, 30_000))) say('  ⚠ the challenge is still showing after 30s - the list below is probably incomplete');
-        await page.waitForNetworkIdle({ idleTime: 500, timeout: REQUEST_TIMEOUT_MS }).catch(() => {});
     }
+    await settle(page);
     const title = await page.title().catch(() => '');
     say(`  HTTP ${response?.status() ?? '-'}, title "${title}"${challenge ? ', after the challenge' : ''}; listening ${WAIT_MS / 1000}s more for late calls...`);
     await sleep(WAIT_MS);

@@ -147,7 +147,7 @@ async function checkEndpoints(c, endpoints) {
     for (const endpoint of endpoints) {
         section(endpoint);
         const r = await c.api(endpoint);
-        if (check(r.status === 200, `200 in ${r.ms}ms (${r.cache}${r.proxy ? `, via ${r.proxy}` : ''})`)) printStructure(r.body);
+        if (check(r.status === 200, `${r.status} in ${r.ms}ms${r.cache ? ` (${r.cache}${r.proxy ? `, via ${r.proxy}` : ''})` : ''}`)) printStructure(r.body);
         else printFailure(r);
     }
 }
@@ -376,11 +376,14 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
     proxy.kill();
 }
 
-async function mockSocketMessages({ upstream, launch, direct, ports }) {
-    console.log("\n===== mock: the session page's WebSocket messages (/api/ws/messages) =====");
+async function mockSocketMessages({ upstream, launch, direct, ports, homeUrl }) {
+    console.log("\n===== mock: the session page's WebSocket messages (/api/ws/messages), on a page that never goes network-idle =====");
+    upstream.setPageMode('busy'); // like pissbett1's page: it keeps connections open...
+    upstream.setChallenge(false); // ...and shows no challenge, so nothing else lets the page load finish early
     const proxy = launch('websocket', ports.instances[5], { ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0' });
     const c = client(proxy.url);
-    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
+    if (!check(Boolean(await waitForReady(c)) && upstream.hits('/api/hold?n=0') > 0,
+        'proxy warmed up although the page keeps 3 requests open (it never goes network-idle)')) return proxy.kill();
     const socketUrl = `${direct.TARGET_ORIGIN.replace(/^http/, 'ws')}${SOCKET_PATH}`;
     let first = null;
     for (const until = Date.now() + 15_000; Date.now() < until;) { // the socket opens once the page has loaded
@@ -416,6 +419,8 @@ async function mockSocketMessages({ upstream, launch, direct, ports }) {
     const ws = (await c.json('/health')).session?.websocket;
     check(Boolean(ws?.open?.includes(socketUrl)) && ws.messages > 3 && upstream.state.socketConnections >= 1,
         `/health: socket open, ${ws?.messages} messages recorded, ${ws?.bufferMb} MB kept`);
+    const legacy = await c.get(`/fetch?url=${encodeURIComponent(homeUrl)}`);
+    check(legacy.status === 200 && legacy.ms < 30_000, `legacy /fetch of that page -> ${legacy.status} in ${legacy.ms}ms (no wait for network idle)`);
     proxy.kill();
 }
 
@@ -648,14 +653,17 @@ async function mockPersistence({ upstream, launch, direct, ports, tmp }) {
     fifth.kill();
 }
 
-async function mockDiscovery({ ports, tmp }) {
+async function mockDiscovery({ upstream, ports, tmp }) {
     console.log('\n===== mock: scripts/discover.js against the fake site =====');
-    const run = await runDiscover(['--json', '--wait-ms', '1500'], {
-        TARGET_ORIGIN: `http://127.0.0.1:${ports.site}`, TARGET_HOME_PATH: MOCK_HOME_PATH,
-        STATE_DIR: path.join(tmp, 'discover'), PROXY_ENV_FILE: path.join(tmp, 'no-such.env'),
-    });
-    let result = null;
-    try { result = JSON.parse(run.out); } catch { /* checked next */ }
+    const discover = async () => {
+        const run = await runDiscover(['--json', '--wait-ms', '1500'], {
+            TARGET_ORIGIN: `http://127.0.0.1:${ports.site}`, TARGET_HOME_PATH: MOCK_HOME_PATH,
+            STATE_DIR: path.join(tmp, 'discover'), PROXY_ENV_FILE: path.join(tmp, 'no-such.env'),
+        });
+        try { return { ...run, result: JSON.parse(run.out) }; } catch { return { ...run, result: null }; }
+    };
+    const run = await discover();
+    const { result } = run;
     if (!check(run.code === 0 && Boolean(result), `discover.js finished (exit ${run.code}) and printed its result as JSON`)) return;
     const listed = (p) => result.candidates.find((x) => x.path === p);
     const [fixturesCall, liveCall] = PAGE_CALLS;
@@ -668,6 +676,14 @@ async function mockDiscovery({ ports, tmp }) {
     const socket = (result.sockets ?? []).find((s) => s.url === `ws://127.0.0.1:${ports.site}${SOCKET_PATH}`);
     check(Boolean(socket) && socket.messages >= 3 && new RegExp(`events: object\\(${SOCKET_EVENTS}\\)`).test(socket.largest?.shape ?? ''),
         `the WebSocket is listed: ${socket ? `${socket.url}, ${socket.messages} messages, largest ${socket.largest?.shape}` : 'missing'}`);
+
+    section("a page that never goes network-idle and shows no challenge (as pissbett1's)");
+    upstream.setPageMode('busy');
+    upstream.setChallenge(false);
+    const busy = await discover();
+    check(busy.code === 0 && busy.result?.page?.challenge === false && Boolean(busy.result.candidates.find((x) => x.path === fixturesCall))
+        && busy.result.sockets?.length === 1, `discover.js finished (exit ${busy.code}) with ${busy.result?.candidates?.length ?? 0} candidate(s) `
+        + `and ${busy.result?.sockets?.length ?? 0} socket(s)`);
 }
 
 async function runMock() {
@@ -706,6 +722,8 @@ async function runMock() {
                 check(false, `${scenario.name} aborted: ${err.stack || err.message}`);
             }
             upstream.setApiMode('ok');
+            upstream.setPageMode('normal');
+            upstream.setChallenge(true);
             upstream.state.proxies.forEach((_, i) => upstream.setProxyMode(i, 'ok'));
         }
     } finally {

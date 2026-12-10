@@ -56,6 +56,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         apiPortRequests: 0,    // API calls that came to the cross-origin port
         challengeServes: 0,    // times a page answered with its challenge (no cf_clearance cookie)
         socketConnections: 0,  // WebSockets the pages opened
+        pageMode: 'normal',    // normal | busy: the page also keeps 3 requests open, so it never goes network-idle (as pissbett1's)
+        challenge: true,       // false: pages never show the challenge (pissbett1 showed none)
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
     };
     const servers = [];
@@ -107,6 +109,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                 return send(200, { fixtures, pagination }, 150);
             }
             case '/api/sports/live': return send(200, { enabled: true, matches: [fixture(0, 'LIVE')], at: Date.now() });
+            case '/api/hold': return undefined; // never answered: a connection the page keeps open
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
             default: return send(404, { error: 'Not found' });
         }
@@ -121,7 +124,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             res.writeHead(404);
             return res.end();
         }
-        const cleared = hasClearance(req);
+        const cleared = hasClearance(req) || !state.challenge;
         if (!cleared) state.challengeServes++;
         res.writeHead(200, { 'content-type': 'text/html' });
         res.end(cleared
@@ -130,7 +133,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                <script>${PAGE_CALLS.map((call) => `fetch('${call}').catch(() => {});`).join(' ')}
                  const ws = new WebSocket('ws://' + location.host + '${SOCKET_PATH}${SOCKET_QUERY}');
                  ws.binaryType = 'arraybuffer';
-                 ws.onopen = () => ws.send(JSON.stringify({ action: 'subscribeToUpcomingEvents', requestId: 'mock-1' }));</script></body></html>`
+                 ws.onopen = () => ws.send(JSON.stringify({ action: 'subscribeToUpcomingEvents', requestId: 'mock-1' }));
+                 ${state.pageMode === 'busy' ? "for (let i = 0; i < 3; i++) fetch('/api/hold?n=' + i).catch(() => {});" : ''}</script></body></html>`
             : `<html><head><title>Just a moment...</title></head><body><script>
                  setTimeout(() => { document.cookie = 'cf_clearance=mock' + Date.now() + '; path=/; max-age=86400'; location.reload(); }, 1000);
                </script></body></html>`);
@@ -189,6 +193,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     return {
         state,
         setApiMode: (mode) => { state.apiMode = mode; },
+        setPageMode: (mode) => { state.pageMode = mode; },
+        setChallenge: (on) => { state.challenge = on; },
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
         hits: (key) => state.hits[key] || 0,
         times: (key) => state.hitTimes[key] || [],

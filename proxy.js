@@ -480,6 +480,10 @@ async function watchSockets(page, socketLog) {
 // ---------------------------------------------------------------------------
 
 const isChallengeTitle = (title) => /just a moment|attention required|checking your browser/i.test(title || '');
+// Pages that keep connections open (WebSockets, server-sent events, polling) never go network-idle: navigations
+// wait for the document only, then give the page's own calls up to SETTLE_MS to finish - without failing on it.
+const SETTLE_MS = 10_000;
+const settle = (page, ms = SETTLE_MS) => page.waitForNetworkIdle({ idleTime: 500, concurrency: 2, timeout: Math.max(1, ms) }).catch(() => {});
 // Warmup errors that point at the proxy rather than at the site.
 const PROXY_FAULT = /ERR_(PROXY|TUNNEL|EMPTY_RESPONSE|CONNECTION_(RESET|CLOSED|REFUSED|FAILED|TIMED_OUT)|TIMED_OUT|INVALID_AUTH_CREDENTIALS|SOCKS)|Navigation timeout|answered HTTP 5\d\d/i;
 
@@ -524,10 +528,11 @@ async function createSession(route, browser) {
         await watchSockets(page, session.socketLog); // before the page loads, so its sockets are seen from the start
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
         page.on('close', () => markSessionBroken(session, 'page closed'));
-        const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'networkidle2', timeout: REQUEST_TIMEOUT_MS });
+        const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
         if (res && res.status() >= 500) throw new Error(`warmup page answered HTTP ${res.status()}`);
         session.challengeSolved = isChallengeTitle(await page.title().catch(() => ''));
         if (!(await waitForChallengeToClear(page, 30_000))) throw new Error('challenge page still showing after 30s');
+        await settle(page); // the page's API calls, cookies and sockets
         session.lastVerifiedAt = Date.now();
         pool.everWarm = true;
         await snapshotCookies(route, { browser, force: true });
@@ -1557,7 +1562,8 @@ app.get('/fetch', async (req, res) => {
             await pacer.pace({ maxWaitMs: Math.max(0, remainingMs - 1000) }).catch((err) => {
                 throw err instanceof PacingQueueFull ? new HttpError(503, err.message, {}, retryAfter(err.waitMs)) : err;
             });
-            const response = await page.goto(parsed.href, { waitUntil: 'networkidle2', timeout: Math.max(1000, deadline - Date.now()) });
+            const response = await page.goto(parsed.href, { waitUntil: 'domcontentloaded', timeout: Math.max(1000, deadline - Date.now()) });
+            await settle(page, Math.min(SETTLE_MS, deadline - Date.now() - 1000));
             const status = response ? response.status() : 0;
             const html = await page.content();
             return { status, url: targetUrl, bodySnippet: html.substring(0, 3000) };

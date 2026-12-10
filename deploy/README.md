@@ -161,23 +161,64 @@ curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what 
 
 ### pissbett1.com's endpoints
 
-Looked at on 2026-12-10, with one load of `/en/home` in a browser. The site is not a Next.js app but a
-single-page app, and pissbett1.com itself has no `/api/` routes: its data comes from subdomains.
+Checked on 2026-12-10 against the live site, through the proxy. The site is a single-page app, not
+Next.js, and pissbett1.com itself has no `/api/` routes: its data comes from subdomains - matches and
+odds from `sp.pissbett1.com` over a WebSocket, match results from `api.pissbett1.com`. Its page never
+goes network-idle (it keeps connections open), so sessions wait for the document and then at most 10 s.
 
-| Host | What it serves |
+Settings: `TARGET_HOME_PATH=/en/home` (the default) and `TARGET_API_BASE=https://api.pissbett1.com`.
+
+| Data | How to get it |
 |---|---|
-| `sp.pissbett1.com` | The sportsbook. **Matches and odds only come over its WebSocket** `wss://sp.pissbett1.com/uws-player` - read them with `GET /api/ws/messages`. Its JSON GET endpoints: `/api/player/menu-structure` (sports, countries and leagues, about 115 KB) and `/api/player/markets-template?sportId=<id>` (market definitions). |
-| `api.pissbett1.com` | Site configuration (`/api/configs`, `/api/configs/ui?code=...`) and casino game lists |
-| `ts.pissbett1.com` | Translation files (`/public/en/*.json`) |
+| Upcoming matches with odds (the home page's top events) | `GET /api/ws/messages` - the home page's socket `wss://sp.pissbett1.com/uws-player` |
+| Sports, countries and leagues (ids and names) | `GET /api/ws/messages` - the socket's first message |
+| Match results: finished matches with scores | `GET /api/fetch?endpoint=/api/sportsbook/finished-events?sportId=50&from=...&to=...&limit=50&offset=0` |
 
-Settings for it: `TARGET_API_BASE=https://sp.pissbett1.com`, so that
-`/api/fetch?endpoint=/api/player/menu-structure` works (a cache rule for it is optional - the menu
-changes rarely). The socket needs no setting: the home page opens it. From the site's JavaScript: its
-client subscribes with actions such as `subscribeToSports`, `subscribeToEvents` and
-`subscribeToUpcomingEvents`; replies carry `events`, `teams` and `menu` objects, later messages with
-`"action": "update"` carry changes, and large replies arrive gzip-compressed in binary frames. The home
-page subscribes to what it shows - its top events by league, with 1X2 odds. Check this against real
-messages before building on it.
+**Matches and odds** - the socket's messages, in order:
+
+- `{ menu, sports, countries, leagues, wsUuid }`: the menu - `sports`, `countries` and `leagues`, each
+  with `id` and `name` (29, 101 and 521 of them on 10 Dec).
+- `{ action: "subscribeToTopEvents", events, teams, total, hasMore, ... }`: the home page's top events
+  (48 of 77 football matches on 10 Dec). Each event has `id`, `startDate` (Unix seconds), `isLive`,
+  `sport.id`, `country.id`, `league.id`, `team1.id`, `team2.id` and `markets`. Names are not in the
+  event: look `team1.id` / `team2.id` up in `teams` of the same message, `league.id` / `country.id` in
+  the menu message. In `markets`, the match result is `code: "1x2"` with
+  `prices: [{ code: "1", rate: 7.36 }, { code: "2", rate: 1.47 }, { code: "X", rate: 4.84 }]`.
+- `{ action: "update", ... }`: changes to merge (menu counts, teams, leagues, events), and
+  `{ action: "ping" }` heartbeats every few seconds.
+
+Only what the home page subscribes to comes through - its top events. `sp.pissbett1.com`'s own JSON
+endpoints (`/api/player/menu-structure`, `/api/player/markets-template?sportId=`) are out of reach with
+this `TARGET_API_BASE` (`/api/fetch` serves one API host); the socket brings the menu anyway.
+
+**Match results** - `/api/sportsbook/finished-events` on `api.pissbett1.com`, what the site's
+results page (`/en/sport/results?tab=finished`) loads:
+
+- `sportId` (required): `50` is Football; other ids in the menu's `sports`.
+- `from`, `to`: Unix seconds - the site's date picker sends day boundaries in local time. Without them
+  it answers the whole archive, newest first.
+- `countryId`, `leagueId`: optional filters.
+- `limit` (the site uses 50) and `offset` page through `count`, the total in the answer.
+
+The answer is `{ events: [...], count }`. Each event has `team1` / `team2` (`{ id, name }`), `league`,
+`country` and `sport` (`{ id, name }`), `unix` (kickoff) and `data.score`: `FT` and `HT` as
+`[home, away]`, `M1` / `M2` the minutes each team scored; `data.ongoing` and `data.finalize` say
+whether it is over. Related: `/api/sportsbook/finished-events/countries?sportId=50` (countries with
+results) and `/api/sportsbook/leagues?sportId=50&limit=100&offset=0`. Football results of 9 December
+(Addis Ababa time, UTC+3) - URL-encode the whole `?endpoint=` value:
+
+```bash
+curl -s "127.0.0.1:8080/api/fetch?endpoint=%2Fapi%2Fsportsbook%2Ffinished-events%3FsportId%3D50%26from%3D1796763600%26to%3D1796849999%26limit%3D50%26offset%3D0"
+```
+
+A cache rule spares the site repeated calls - a finished match's result doesn't change, and today's
+list only grows as matches end:
+
+```ini
+CACHE_SPORTS_PREFIX=/api/sportsbook/finished-events
+CACHE_SPORTS_TTL_MS=60000
+CACHE_SPORTS_STALE_MS=3600000
+```
 
 ### Previous target: narobet.bet's endpoints
 
