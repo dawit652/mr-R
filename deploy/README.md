@@ -154,6 +154,13 @@ curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what 
   answer); ask again with `next`.
 - `socket=<part of the address>` keeps only one socket's entries. Socket addresses never include their
   query string, which may carry tokens.
+- A `closed` entry followed by `opened` on the same session: the site's page reconnected its socket by
+  itself and usually receives its full data again - treat what follows as fresh.
+- If the sockets that brought data go quiet for `WS_STALE_SEC` (120 s; 0 turns this off) - dropped
+  without reconnecting, or the page stuck - the watchdog rebuilds the session, so readers get
+  `reset: true` and fresh data instead of old data forever. Until then `GET /health` answers
+  `"status": "degraded"` with `session.websocket.stale: true`; `session.websocket.lastActivityAt` shows
+  when the last message came.
 - Only what the session page subscribes to is recorded: to capture another page's data, point
   `TARGET_HOME_PATH` at that page. No upstream call is made for this endpoint (except a session warmup
   when there is none), so pacing, backoff and the cache don't apply to it. `GET /health` shows the open

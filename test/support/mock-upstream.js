@@ -195,6 +195,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setApiMode: (mode) => { state.apiMode = mode; },
         setPageMode: (mode) => { state.pageMode = mode; },
         setChallenge: (on) => { state.challenge = on; },
+        dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
         hits: (key) => state.hits[key] || 0,
         times: (key) => state.hitTimes[key] || [],

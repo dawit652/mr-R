@@ -168,6 +168,8 @@ export function loadConfig(env = process.env) {
         CACHE_SPORTS_STALE_MS: number('CACHE_SPORTS_STALE_MS', 2 * 60_000, { min: 0 }),
         // WebSocket messages each session page keeps for GET /api/ws/messages (websocket.js); the oldest go first
         WS_BUFFER_BYTES: number('WS_BUFFER_MB', 20, { min: 0, above: true }) * 1024 * 1024,
+        // A session page whose sockets got data before and then nothing for this long is rebuilt (0 = never)
+        WS_STALE_MS: number('WS_STALE_SEC', 120, { min: 0 }) * 1000,
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),

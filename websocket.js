@@ -87,6 +87,7 @@ export class SocketLog {
         this.seq = 0;          // number of the newest entry
         this.dropped = 0;      // entries dropped to stay within maxBytes
         this.sockets = new Map(); // CDP requestId -> { url, openedAt, closedAt, messages, bytes }
+        this.lastActivityAt = 0;  // last socket opened or message received (proxy.js: a quiet feed means a broken one)
     }
 
     push(entry, bodyBytes) {
@@ -110,12 +111,14 @@ export class SocketLog {
 
     opened(id, url) {
         const s = this.socket(id, url);
+        this.lastActivityAt = Date.now();
         this.push({ socket: s.url, kind: 'opened' }, 0);
     }
 
     received(id, response) {
         const frame = decodeFrame(response);
         if (!frame) return;
+        this.lastActivityAt = Date.now();
         const s = this.socket(id, 'unknown'); // a socket opened before recording started
         s.messages++;
         s.bytes += frame.bytes;
@@ -158,6 +161,7 @@ export class SocketLog {
         const sockets = [...this.sockets.values()];
         return {
             open: sockets.filter((s) => !s.closedAt).map((s) => s.url),
+            lastActivityAt: this.lastActivityAt,
             messages: sockets.reduce((n, s) => n + s.messages, 0),
             lastSeq: this.seq,
             kept: this.entries.length,

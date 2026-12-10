@@ -100,11 +100,28 @@ test('frames of a socket opened before recording started are kept as "unknown"',
     assert.equal(entries(log.read())[0].socket, 'unknown');
 });
 
-test('summary: open sockets, messages, buffer', () => {
+test('summary: open sockets, last activity, messages, buffer', () => {
     const log = new SocketLog({ maxBytes: 1024 * 1024 });
     log.opened('a', 'ws://x/odds?t=1');
     log.received('a', { opcode: 1, payloadData: '{}' });
     log.opened('b', 'ws://x/old');
     log.closed('b');
-    assert.deepEqual(log.summary(), { open: ['ws://x/odds'], messages: 1, lastSeq: 4, kept: 4, bufferMb: 0, dropped: 0 });
+    const { lastActivityAt, ...rest } = log.summary();
+    assert.deepEqual(rest, { open: ['ws://x/odds'], messages: 1, lastSeq: 4, kept: 4, bufferMb: 0, dropped: 0 });
+    assert.ok(Math.abs(Date.now() - lastActivityAt) < 1000);
+});
+
+test('activity: a socket opening or a message counts, a socket closing does not', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+    const log = new SocketLog({ maxBytes: 1024 * 1024 });
+    assert.equal(log.lastActivityAt, 0);
+    log.opened('a', 'ws://x/feed');
+    assert.equal(log.lastActivityAt, 1_000);
+    t.mock.timers.tick(5_000);
+    log.received('a', { opcode: 1, payloadData: '{"n":1}' });
+    assert.equal(log.lastActivityAt, 6_000);
+    t.mock.timers.tick(5_000);
+    log.received('a', { opcode: 8, payloadData: '' }); // no data
+    log.closed('a');
+    assert.equal(log.lastActivityAt, 6_000);
 });

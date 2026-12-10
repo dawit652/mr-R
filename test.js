@@ -380,7 +380,10 @@ async function mockSocketMessages({ upstream, launch, direct, ports, homeUrl }) 
     console.log("\n===== mock: the session page's WebSocket messages (/api/ws/messages), on a page that never goes network-idle =====");
     upstream.setPageMode('busy'); // like pissbett1's page: it keeps connections open...
     upstream.setChallenge(false); // ...and shows no challenge, so nothing else lets the page load finish early
-    const proxy = launch('websocket', ports.instances[5], { ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0' });
+    const staleSec = 3;
+    const proxy = launch('websocket', ports.instances[5], {
+        ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WS_STALE_SEC: String(staleSec), WATCHDOG_INTERVAL_MS: '1000',
+    });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)) && upstream.hits('/api/hold?n=0') > 0,
         'proxy warmed up although the page keeps 3 requests open (it never goes network-idle)')) return proxy.kill();
@@ -421,6 +424,24 @@ async function mockSocketMessages({ upstream, launch, direct, ports, homeUrl }) 
         `/health: socket open, ${ws?.messages} messages recorded, ${ws?.bufferMb} MB kept`);
     const legacy = await c.get(`/fetch?url=${encodeURIComponent(homeUrl)}`);
     check(legacy.status === 200 && legacy.ms < 30_000, `legacy /fetch of that page -> ${legacy.status} in ${legacy.ms}ms (no wait for network idle)`);
+
+    section('the socket drops and the page does not reconnect');
+    const oldId = (await c.json('/health')).session?.id;
+    upstream.dropSockets();
+    let rebuilt = null;
+    let sawStale = false;
+    for (const until = Date.now() + 45_000; Date.now() < until && !rebuilt;) {
+        const h = await c.json('/health');
+        sawStale ||= h.session?.websocket?.stale === true && h.status === 'degraded';
+        if (h.session?.id && h.session.id !== oldId && h.session.websocket?.open?.length) rebuilt = h;
+        else await sleep(500);
+    }
+    check(sawStale, `/health while no data comes: websocket.stale and status degraded`);
+    check(Boolean(rebuilt) && new RegExp(`watchdog: no WebSocket data for \\d+s`).test(proxy.log()),
+        `no socket data for ${staleSec}s -> session #${oldId} rebuilt as #${rebuilt?.session.id}, its socket open again`);
+    const resumed = await c.get(`/api/ws/messages?session=${oldId}&since=${next}`);
+    check(resumed.body?.reset === true && resumed.body.messages?.some((m) => m.data?.events),
+        "readers asking with the old session get reset: true and the new session's full data");
     proxy.kill();
 }
 

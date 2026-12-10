@@ -24,6 +24,8 @@ test('defaults match the documented values', () => {
     assert.equal(c.TARGET_API_BASE, 'https://pissbett1.com');
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
     assert.equal(c.WS_BUFFER_BYTES, 20 * 1024 * 1024);
+    assert.equal(c.WS_STALE_MS, 120_000);
+    assert.equal(loadConfig({ WS_STALE_SEC: '0' }).WS_STALE_MS, 0);
     assert.equal(c.COOKIES_FILE, path.join(ROOT, '.proxy-state', 'cookies.json'));
     assert.equal(c.PROXY_FILE, path.join(ROOT, 'proxies.txt'));
 });
@@ -42,7 +44,7 @@ test('invalid values are rejected with the setting name in the message', () => {
         { REQUEST_JITTER_MS: '2000-500' }, { REQUEST_JITTER_MS: 'lots' }, { REQUEST_MIN_INTERVAL_MS: '-1' },
         { PROXY_MODE: 'sometimes' }, { PORT: '0' }, { PORT: '70000' }, { PORT: '80.5' },
         { BLOCK_BACKOFF_STEPS_MS: '5000,x' }, { PROXY_BENCH_MINUTES: '0' }, { PROXY_WARM_ON_START: 'maybe' },
-        { TARGET_ORIGIN: 'ftp://x' }, { HOST: '0.0.0.0' }, { WS_BUFFER_MB: '0' },
+        { TARGET_ORIGIN: 'ftp://x' }, { HOST: '0.0.0.0' }, { WS_BUFFER_MB: '0' }, { WS_STALE_SEC: '-1' },
     ];
     for (const env of bad) {
         const name = Object.keys(env)[0];

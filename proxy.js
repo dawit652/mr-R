@@ -203,6 +203,7 @@ function routeFor(entry) {
             cookiesAt: 0,
             restoredFromDisk: cookies.length > 0,
             lastUsedAt: 0,
+            usesSockets: false,      // its pages got data over WebSockets (the watchdog then expects them to keep doing so)
         };
         routes.set(key, route);
     } else if (entry) {
@@ -259,7 +260,13 @@ async function launchBrowser() {
     const browser = await puppeteer.launch({
         headless: true,
         executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined, // fall back to Puppeteer's Chrome
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', INSTANCE_MARKER, ...CHROME_EXTRA_ARGS],
+        args: [
+            '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+            // Session pages run for an hour: Chrome must not slow down their timers (e.g. a socket's heartbeat)
+            // while another page is in front or they count as hidden.
+            '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+            INSTANCE_MARKER, ...CHROME_EXTRA_ARGS,
+        ],
         protocolTimeout: 60_000, // a stuck DevTools call fails after 60s instead of Puppeteer's default 180s
     });
     pool.browsers.add(browser);
@@ -689,6 +696,17 @@ function clearanceExpired(route, session) {
     return present && expired && session.createdAt < expiresAt;
 }
 
+/**
+ * The route's pages get data over WebSockets, but this one has received nothing for WS_STALE_MS - its socket
+ * dropped without reconnecting, or the page stopped working. /api/ws/messages would only repeat old data.
+ */
+function socketsStale(route, session, now = Date.now()) {
+    if (!config.WS_STALE_MS) return false;
+    const { socketLog } = session;
+    if (socketLog.sockets.size) route.usesSockets = true;
+    return route.usesSockets && now - Math.max(session.createdAt, socketLog.lastActivityAt) > config.WS_STALE_MS;
+}
+
 async function checkRoute(route) {
     const session = route.session;
     if (!hasLiveSession(route)) {
@@ -707,6 +725,9 @@ async function checkRoute(route) {
     else if (session.browser !== pool.browser) await refreshRoute(route, 'moving to the new browser');
     else if (now - session.createdAt > SESSION_MAX_AGE_MS) await refreshRoute(route, 'session max age');
     else if (clearanceExpired(route, session)) await refreshRoute(route, 'clearance cookie expired');
+    else if (socketsStale(route, session, now)) {
+        await refreshRoute(route, `watchdog: no WebSocket data for ${Math.round((now - Math.max(session.createdAt, session.socketLog.lastActivityAt)) / 1000)}s`);
+    }
 }
 
 async function watchdogTick() {
@@ -1236,8 +1257,10 @@ function sendEntry(res, entry, state) {
 }
 
 function overallStatus() {
-    if (!hasLiveSession(primaryRoute())) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
-    const degraded = breaker.state !== 'closed' || !backoff.check().open || proxyPool.snapshot().fallbackToDirect;
+    const primary = primaryRoute();
+    if (!hasLiveSession(primary)) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
+    const degraded = breaker.state !== 'closed' || !backoff.check().open || proxyPool.snapshot().fallbackToDirect
+        || socketsStale(primary, primary.session);
     return degraded ? 'degraded' : 'ready';
 }
 
@@ -1314,7 +1337,7 @@ app.get('/health', (req, res) => {
             cookieNames: primary.cookies.map((c) => c.name),
             observedApiCalls: pool.observed.size,
             apiBaseSeen: apiBaseSeen(),
-            websocket: s ? s.socketLog.summary() : null,
+            websocket: s ? { ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now) } : null,
         },
         upstream: {
             circuit: breaker.state,
