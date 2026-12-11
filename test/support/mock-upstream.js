@@ -58,6 +58,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         socketConnections: 0,  // WebSockets the pages opened
         pageMode: 'normal',    // normal | busy: the page also keeps 3 requests open, so it never goes network-idle (as pissbett1's)
         challenge: true,       // false: pages never show the challenge (pissbett1 showed none)
+        refusePages: false,    // true: every page (not /api/) answers 403 "Access denied", like a site refusing a client
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
     };
     const servers = [];
@@ -120,6 +121,10 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     const site = http.createServer((req, res) => {
         const url = new URL(req.url, 'http://x');
         if (url.pathname.startsWith('/api/')) return serveApi(req, res, url);
+        if (state.refusePages) {
+            res.writeHead(403, { 'content-type': 'text/html' });
+            return res.end('<html><head><title>Access denied</title></head><body>Too many requests from your address.</body></html>');
+        }
         if (url.pathname === '/favicon.ico') {
             res.writeHead(404);
             return res.end();
@@ -194,6 +199,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         state,
         setApiMode: (mode) => { state.apiMode = mode; },
         setPageMode: (mode) => { state.pageMode = mode; },
+        setRefusePages: (on) => { state.refusePages = on; },
         setChallenge: (on) => { state.challenge = on; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },

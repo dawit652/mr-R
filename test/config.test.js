@@ -12,7 +12,7 @@ test('defaults match the documented values', () => {
     assert.equal(c.PROXY_MODE, 'direct');
     assert.equal(c.PROXY_BENCH_MS, 10 * 60_000);
     assert.equal(c.PROXY_FAIL_THRESHOLD, 3);
-    assert.deepEqual(c.BLOCK_BACKOFF_STEPS_MS, [5_000, 15_000, 60_000]);
+    assert.deepEqual(c.BLOCK_BACKOFF_STEPS_MS, [60_000, 180_000]);
     assert.equal(c.BLOCK_PAUSE_MS, 10 * 60_000);
     assert.equal(c.BLOCK_RESET_AFTER_OK, 5);
     assert.equal(c.BLOCK_WARN_PCT, 5);

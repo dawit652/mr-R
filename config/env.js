@@ -139,8 +139,9 @@ export function loadConfig(env = process.env) {
         // Circuit breaker (network errors, timeouts, 5xx/non-JSON answers)
         BREAKER_THRESHOLD: number('BREAKER_THRESHOLD', 5, { min: 1, integer: true }),
         BREAKER_OPEN_MS: number('BREAKER_OPEN_MS', 30_000, { min: 1 }),
-        // Block backoff on 403/429 (session.js)
-        BLOCK_BACKOFF_STEPS_MS: list('BLOCK_BACKOFF_STEPS_MS', [5_000, 15_000, 60_000]),
+        // Block backoff on 403/429 (session.js): sites refuse in spells of minutes (narobet.bet, 10-11 Dec 2026), so
+        // seconds-long steps only spent refused calls and ran the count up to the 10-minute pause.
+        BLOCK_BACKOFF_STEPS_MS: list('BLOCK_BACKOFF_STEPS_MS', [60_000, 180_000]),
         BLOCK_PAUSE_MS: number('BLOCK_PAUSE_MS', 10 * 60_000, { min: 1 }),
         BLOCK_RESET_AFTER_OK: number('BLOCK_RESET_AFTER_OK', 5, { min: 1, integer: true }),
         PAUSE_STALE_MAX_MS: number('PAUSE_STALE_MAX_MIN', 60, { min: 0 }) * 60_000,

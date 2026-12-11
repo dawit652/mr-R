@@ -475,7 +475,7 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
-    note(`backoff steps scaled down for the test: ${steps.join('ms, ')}ms, pause 8s (defaults 5s, 15s, 60s, 10 min)`);
+    note(`backoff steps scaled down for the test: ${steps.join('ms, ')}ms, pause 8s (defaults 1 min, 3 min, then a 10-min pause)`);
 
     const fixtures = await c.api(MOCK_CACHE_ENDPOINT, '&fresh=1');
     check(fixtures.status === 200, 'cached the fixture list before the blocks start');
@@ -484,16 +484,26 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     section('upstream answers 403 to everything');
     upstream.setApiMode('block403');
     const statuses = [];
-    for (let i = 1; i <= 4; i++) statuses.push((await c.api(`/api/plain/?block=${i}`)).status);
+    let afterFirst = null;
+    for (let i = 1; i <= 4; i++) {
+        statuses.push((await c.api(`/api/plain/?block=${i}`)).status);
+        if (i === 1) afterFirst = await c.json('/health');
+    }
     const t = [1, 2, 3, 4].map((i) => upstream.times(`/api/plain/?block=${i}`)[0]);
     const gaps = t.slice(1).map((time, i) => time - t[i]);
     check(statuses.every((s) => s === 502) && t.every(Boolean), `4 calls, each reached upstream and got 403 (client saw ${statuses.join(', ')})`);
     for (let i = 0; i < 3; i++) {
         check(gaps[i] >= steps[i] - 5 && gaps[i] < steps[i] + 2000, `403 #${i + 1} -> next upstream call ${gaps[i]}ms later (expected ~${steps[i]}ms)`);
     }
+    check(afterFirst?.status === 'ready' && afterFirst.upstream?.backoff?.state === 'backoff',
+        `/health right after one refusal: ${afterFirst?.status} (backoff ${afterFirst?.upstream?.backoff?.state}) - a short backoff is no outage`);
+    check(/WARN \[backoff\] upstream answered 403 \(\/api\/plain\/: application\/json, "\{"error":"Forbidden"\}"\), 1 block\(s\) in a row/.test(proxy.log()),
+        'the refusal is logged with what the site answered');
     const status = await c.json('/session/status');
     check(status.backoff.state === 'paused' && status.backoff.consecutiveBlocks === 4, `403 #4 -> ${status.backoff.state}, ${status.backoff.consecutiveBlocks} blocks in a row`);
     check(/CRITICAL \[backoff\].*pausing ALL upstream calls/.test(proxy.log()), 'CRITICAL log written');
+    const pausedHealth = await c.json('/health');
+    check(pausedHealth.status === 'degraded', `/health during the pause: ${pausedHealth.status} (expected degraded)`);
 
     section('during the pause');
     const before = upstream.hits('/api/plain/?paused=1');
@@ -525,6 +535,20 @@ async function mockBackoff({ upstream, launch, direct, ports }) {
     await c.api('/api/plain/?ok=5');
     const afterFive = (await c.json('/session/status')).backoff.consecutiveBlocks;
     check(afterFour === 4 && afterFive === 0, `block count after 4 successes: ${afterFour}, after 5: ${afterFive} (expected 4, then 0)`);
+
+    section('a session refresh while the site refuses its pages: the working session keeps serving');
+    const healthBefore = await c.json('/health');
+    upstream.setRefusePages(true);
+    const refresh = await c.post('/session/refresh');
+    upstream.setRefusePages(false);
+    const healthAfter = await c.json('/health');
+    const error = refresh.body?.results?.[0]?.error ?? '';
+    check(refresh.status === 502 && /warmup page answered HTTP 403/.test(error), `manual refresh -> ${refresh.status} (${error})`);
+    check(healthAfter.session?.warm === true && healthAfter.session.id === healthBefore.session?.id,
+        `session #${healthAfter.session?.id} still in use (was #${healthBefore.session?.id})`);
+    check(/upstream answered 403 \(warmup \/[^:]*: "Access denied"\)/.test(proxy.log()), 'the refused warmup counts as a refusal, logged with the page title');
+    const served = await c.api('/api/plain/?afterRefusedWarmup=1');
+    check(served.status === 200, `the next API call is answered (${served.status}) once the short backoff is over`);
     proxy.kill();
 }
 
@@ -745,6 +769,7 @@ async function runMock() {
             upstream.setApiMode('ok');
             upstream.setPageMode('normal');
             upstream.setChallenge(true);
+            upstream.setRefusePages(false);
             upstream.state.proxies.forEach((_, i) => upstream.setProxyMode(i, 'ok'));
         }
     } finally {
