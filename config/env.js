@@ -127,6 +127,25 @@ export function loadConfig(env = process.env) {
             + 'e.g. /api/sports/ (without the ?query - rules ignore it)');
     }
 
+    // Sports feed (feed.js): every match of these sports in one snapshot. pissbett1's football is 50; off turns it off.
+    const feedSports = raw('FEED_SPORTS') ?? '50';
+    const FEED_SPORTS = /^(off|none|0)$/i.test(feedSports) ? [] : [...new Set(feedSports.split(',').map((s) => s.trim()))].map(Number);
+    if (FEED_SPORTS.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+        throw new ConfigError(`FEED_SPORTS=${feedSports} is invalid: expected sport ids separated by commas (pissbett1's football is 50), or off`);
+    }
+    const FEED_MARKETS = (raw('FEED_MARKETS') ?? '1x2,OU,BTS,AH,DC').split(',').map((s) => s.trim());
+    if (FEED_MARKETS.some((code) => !/^[A-Za-z0-9_.+-]{1,32}$/.test(code))) {
+        throw new ConfigError(`FEED_MARKETS=${raw('FEED_MARKETS')} is invalid: expected market codes separated by commas, e.g. 1x2,OU,BTS,AH,DC`);
+    }
+    let FEED_SOCKET_URL = null;
+    if (raw('FEED_SOCKET_URL') !== undefined) {
+        try { FEED_SOCKET_URL = new URL(raw('FEED_SOCKET_URL')); } catch { /* reported below */ }
+        if (FEED_SOCKET_URL?.protocol !== 'ws:' && FEED_SOCKET_URL?.protocol !== 'wss:') {
+            throw new ConfigError(`FEED_SOCKET_URL=${raw('FEED_SOCKET_URL')} is invalid: expected a ws:// or wss:// address `
+                + '(leave it out to use the address of the session page\'s own socket)');
+        }
+    }
+
     return Object.freeze({
         // Server
         PORT: number('PORT', 8080, { min: 1, max: 65535, integer: true }),
@@ -187,6 +206,16 @@ export function loadConfig(env = process.env) {
         WS_BUFFER_BYTES: number('WS_BUFFER_MB', 20, { min: 0, above: true }) * 1024 * 1024,
         // A session page whose sockets got data before and then nothing for this long is rebuilt (0 = never)
         WS_STALE_MS: number('WS_STALE_SEC', 120, { min: 0 }) * 1000,
+        // Sports feed (feed.js): every match of FEED_SPORTS from now to FEED_DAYS ahead, one snapshot every FEED_REFRESH_SEC
+        FEED_ENABLED: FEED_SPORTS.length > 0,
+        FEED_SPORTS,
+        FEED_MARKETS,
+        FEED_DAYS: number('FEED_DAYS', 30, { min: 1, max: 90 }),
+        FEED_REFRESH_MS: number('FEED_REFRESH_SEC', 120, { min: 5, max: 3600 }) * 1000,
+        FEED_TIMEOUT_MS: number('FEED_TIMEOUT_SEC', 30, { min: 1, max: 300 }) * 1000,
+        // No snapshot for this long (at least two refresh periods) while the site speaks the protocol: degraded (0 = never)
+        FEED_STALE_MS: number('FEED_STALE_MIN', 10, { min: 0 }) * 60_000,
+        FEED_SOCKET_URL: FEED_SOCKET_URL?.href ?? null, // null: the address of the session page's own socket
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),
