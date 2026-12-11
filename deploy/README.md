@@ -162,7 +162,15 @@ curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what 
   `"status": "degraded"` with `session.websocket.stale: true`; `session.websocket.lastActivityAt` shows
   when the last message came.
 - Only what the session page subscribes to is recorded: to capture another page's data, point
-  `TARGET_HOME_PATH` at that page. No upstream call is made for this endpoint (except a session warmup
+  `TARGET_HOME_PATH` at that page, or list it in `TARGET_THEN_PATHS` (comma-separated): after the home
+  page the session moves on to each one inside the site, as a visitor does (the page's own link, else
+  the app's router), waits `TARGET_THEN_WAIT_SEC` (8) on each and stays on the last; every page's
+  subscription is recorded. Some pages subscribe only when reached this way (pissbett1's
+  `/en/sport/pre-match/upcoming`, by its link on `/en/sport/pre-match`). pissbett1 (11 Dec 2026):
+  `PAGE_VIEWPORT=1366x768` (at Chrome's 800x600 the site's phone layout redirects these pages) and
+  `TARGET_THEN_PATHS=/en/sport/pre-match/today/50,/en/sport/pre-match,/en/sport/pre-match/upcoming`
+  record today's football (86 matches, 50 leagues) and the soonest 100 matches (57 leagues) besides
+  the home page's top events (48 matches, 5 leagues). No upstream call is made for this endpoint (except a session warmup
   when there is none), so pacing, backoff and the cache don't apply to it. `GET /health` shows the open
   sockets and message counts under `session.websocket`.
 

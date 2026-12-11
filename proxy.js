@@ -548,6 +548,7 @@ async function createSession(route, browser) {
     try {
         if (route.proxy?.username) await page.authenticate({ username: route.proxy.username, password: route.proxy.password });
         await page.setUserAgent(pool.userAgent);
+        if (config.PAGE_VIEWPORT) await page.setViewport(config.PAGE_VIEWPORT);
         watchApiTraffic(page);
         await watchSockets(page, session.socketLog); // before the page loads, so its sockets are seen from the start
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
@@ -570,6 +571,7 @@ async function createSession(route, browser) {
         }
         if (!(await waitForChallengeToClear(page, 30_000))) throw new Error('challenge page still showing after 30s');
         await settle(page); // the page's API calls, cookies and sockets
+        await visitThenPaths(session);
         session.lastVerifiedAt = Date.now();
         pool.everWarm = true;
         await snapshotCookies(route, { browser, force: true });
@@ -583,6 +585,33 @@ async function createSession(route, browser) {
         session.retired = true; // closing it below is not a breakage
         await page.close().catch(() => {});
         throw err;
+    }
+}
+
+// TARGET_THEN_PATHS: after the home page, the session page moves on to these pages one after another inside the site,
+// as a visitor does - by the page's own link when it shows one, else through the app's router (pushState, popstate) -
+// so the single-page app keeps its socket and subscribes to each page's data, which GET /api/ws/messages records like
+// the home page's. Some pages subscribe only when reached this way, not when loaded directly. The page stays on the
+// last one. A step that fails is logged and skipped; it never fails the session.
+async function visitThenPaths(session) {
+    for (const path of config.TARGET_THEN_PATHS) {
+        try {
+            const how = await withTimeout(session.page.evaluate((p) => {
+                const link = [...document.querySelectorAll('a[href]')].find((a) => a.getAttribute('href') === p);
+                if (link) {
+                    link.click();
+                    return 'its link';
+                }
+                history.pushState({}, '', p);
+                dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+                return 'the router';
+            }, path), PROBE_TIMEOUT_MS, 'page did not answer');
+            await sleep(config.TARGET_THEN_WAIT_MS);
+            const at = await session.page.evaluate(() => location.pathname).catch(() => '?');
+            log(`[session] #${session.id} moved on to ${path} by ${how}${at === path ? '' : ` - but the page is at ${at}`}`);
+        } catch (err) {
+            logWarn(`[session] #${session.id} could not move on to ${path}: ${err.message}`);
+        }
     }
 }
 
@@ -1384,7 +1413,7 @@ app.get('/health', (req, res) => {
     const proxies = proxyPool.snapshot();
     res.json({
         status: overallStatus(),
-        target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, apiBase: TARGET_API_BASE },
+        target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, thenPaths: config.TARGET_THEN_PATHS, apiBase: TARGET_API_BASE },
         browser: {
             connected: Boolean(pool.browser?.connected),
             pid: pool.browser?.process()?.pid ?? null,
