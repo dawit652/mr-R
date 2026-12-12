@@ -2055,7 +2055,9 @@ server = app.listen(PORT, HOST, async (err) => {
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);
-    if (!config.CACHE_SPORTS_PREFIX) log('[cache] no rule for the sports endpoint yet - set CACHE_SPORTS_PREFIX once node scripts/discover.js has found it');
+    const seconds = (ms) => (ms >= 3_600_000 ? `${ms / 3_600_000}h` : ms >= 60_000 ? `${ms / 60_000}min` : `${ms / 1000}s`);
+    if (CACHE_RULES.length) log(`[cache] cached by rule: ${CACHE_RULES.map((r) => `${r.prefix}* for ${seconds(r.ttlMs)}`).join(', ')}`);
+    else log('[cache] no rule for the sports endpoint yet - set CACHE_SPORTS_PREFIX once node scripts/discover.js has found it');
     const [jitterLo, jitterHi] = config.REQUEST_JITTER_MS;
     log(`[pacing] ${jitterLo}-${jitterHi}ms jitter and at least ${config.REQUEST_MIN_INTERVAL_MS}ms between upstream calls; `
         + `403/429 backoff ${config.BLOCK_BACKOFF_STEPS_MS.map((ms) => `${ms / 1000}s`).join(' -> ')} -> pause ${config.BLOCK_PAUSE_MS / 60_000} min`);
