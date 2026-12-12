@@ -626,18 +626,19 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
 }
 
 async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
-    console.log("\n===== mock: upcoming matches from meribets' pre-match list (GET /api/matches) =====");
+    console.log("\n===== mock: upcoming matches from meribets' pre-match lists, football's and the rest (GET /api/matches) =====");
     const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
     const proxy = launch('matches', ports.instances[7], {
         ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'on', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (MATCHES_ENABLED=on, TARGET_API_BASE at the mock meribets API)')) return proxy.kill();
-    const listKey = `${MERIBETS_API_PATH}/pc/AD009/0`;
+    const footballKey = `${MERIBETS_API_PATH}/pc/AD009/${MERIBETS_FOOTBALL}`;
+    const restKey = `${MERIBETS_API_PATH}/pc/AD009/0`;
     const namesKey = `${MERIBETS_API_PATH}/pc/AD017/1`;
     const total = MERIBETS_FOOTBALL_MATCHES + MERIBETS_OTHER_MATCHES;
 
-    section('every upcoming match, by kickoff, with sport names');
+    section("every upcoming match, by kickoff, with sport names - football from its own list, as the site's pages ask");
     const all = await c.get('/api/matches');
     const kickoffs = (all.body?.matches ?? []).map((m) => Date.parse(m.kickoff));
     check(all.status === 200 && all.body?.total === total && all.body.matches.length === total && all.cache === 'MISS',
@@ -649,16 +650,18 @@ async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
     check(JSON.stringify(all.body?.sports) === JSON.stringify([
         { id: MERIBETS_FOOTBALL, name: 'Football', matches: MERIBETS_FOOTBALL_MATCHES }, { id: 154830, name: 'Volleyball', matches: MERIBETS_OTHER_MATCHES },
     ]), `sports: ${JSON.stringify(all.body?.sports)}`);
-    check(upstream.hits(listKey) === 1 && upstream.hits(namesKey) === 1, `the site was asked once for the list and once for sport names (${upstream.hits(listKey)}, ${upstream.hits(namesKey)})`);
+    check(upstream.hits(footballKey) === 1 && upstream.hits(restKey) === 1 && upstream.hits(namesKey) === 1,
+        `the site was asked once for each list and once for sport names (football ${upstream.hits(footballKey)}, `
+        + `the rest ${upstream.hits(restKey)}, names ${upstream.hits(namesKey)})`);
     check(typeof all.body?.updatedAt === 'string' && Math.abs(Date.now() - Date.parse(all.body.updatedAt)) < 60_000, `updatedAt ${all.body?.updatedAt}`);
     let known = 0;
     for (const giveUpAt = Date.now() + 10_000; Date.now() < giveUpAt; await sleep(250)) {
         known = (await c.json('/health')).results?.knownEvents ?? 0;
         if (known >= total + 1) break;
     }
-    check(known === total + 1, `results.js learned the names from the same list: ${known} events known (expected ${total + 1}: the started match too, no outright)`);
+    check(known === total + 1, `results.js learned the names from the same lists: ${known} events known (expected ${total + 1}: the started match too, no outright)`);
 
-    section('filters and paging come from the cached list');
+    section('filters and paging come from the cached lists');
     const football = await c.get(`/api/matches?sport=${MERIBETS_FOOTBALL}&limit=5`);
     check(football.status === 200 && football.cache === 'HIT' && football.body?.total === MERIBETS_FOOTBALL_MATCHES && football.body.more === true
         && football.body.matches.length === 5 && football.body.matches.every((m) => m.sportId === MERIBETS_FOOTBALL),
@@ -668,12 +671,22 @@ async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
     const windowed = await c.get(`/api/matches?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
     check(windowed.status === 200 && windowed.body?.total === 11, `?from=+9.5h&to=+20.5h -> ${windowed.body?.total} matches (expected 11, kicking off 10-20 h ahead)`);
     const viaFetch = await c.api('/pc/AD009/0');
-    check(viaFetch.status === 200 && viaFetch.cache === 'HIT' && upstream.hits(listKey) === 1,
-        `/api/fetch?endpoint=/pc/AD009/0 shares the cache rule -> X-Cache ${viaFetch.cache}, list asked for ${upstream.hits(listKey)} time(s)`);
+    check(viaFetch.status === 200 && viaFetch.cache === 'HIT' && upstream.hits(restKey) === 1,
+        `/api/fetch?endpoint=/pc/AD009/0 shares the cache rule -> X-Cache ${viaFetch.cache}, list asked for ${upstream.hits(restKey)} time(s)`);
     for (const bad of ['?sport=football', '?limit=0', '?from=yesterday', '?from=1797091200']) {
         const r = await c.get(`/api/matches${bad}`);
         check(r.status === 400, `/api/matches${bad} -> ${r.status} (expected 400)`);
     }
+
+    section('football\'s list answered with no list (as while the site offers no football): the other sports still come');
+    upstream.setMeribetsFootball(false);
+    const without = await c.get('/api/matches?fresh=1');
+    check(without.status === 200 && without.body?.total === MERIBETS_OTHER_MATCHES
+        && JSON.stringify(without.body.sports?.map((s) => s.id)) === JSON.stringify([154830]),
+    `/api/matches?fresh=1 -> ${without.status}, ${without.body?.total} matches (expected ${MERIBETS_OTHER_MATCHES}), sports ${JSON.stringify(without.body?.sports?.map((s) => s.id))}`);
+    upstream.setMeribetsFootball(true);
+    const back = await c.get('/api/matches?fresh=1');
+    check(back.status === 200 && back.body?.total === total, `football offered again -> ${back.body?.total} matches (expected ${total})`);
     proxy.kill();
 }
 

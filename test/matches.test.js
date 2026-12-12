@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { listEvent, listEvents, sportNamesOf, upcomingMatches } from '../matches.js';
+import { MATCH_LIST_PATHS, listEvent, listEvents, mergeLists, sportNamesOf, upcomingMatches } from '../matches.js';
 
 // Shapes as meribets sent them on 12 Dec 2026 (pc/AD009/6046, lc/AD009, pc/AD017/1): a pre-match list is keyed by event
 // id, the live list is an array; outrights (AJ true) are not matches.
@@ -41,6 +41,23 @@ test('a list is an array or keyed by event id; any other answer is refused', () 
     for (const bad of [null, {}, { Status: 0, Data: [] }, { Status: 1, Data: null }, { Status: 1, Data: 'x' }]) {
         assert.throws(() => listEvents(bad), /answered no match list/);
     }
+});
+
+test('the pre-match lists are merged as the site merges them: by id, the later list winning; one with no list is left out', () => {
+    // The site's pages: bindPrematchEvents([6046, 0]) - football's list, then every other sport's (12 Dec 2026).
+    assert.deepEqual(MATCH_LIST_PATHS, ['/pc/AD009/6046', '/pc/AD009/0']);
+    const football = { Status: 1, Data: { 31447632: list.Data[31447632], 31447634: list.Data[31447634] } };
+    const rest = {
+        Status: 1,
+        Data: { 31447633: list.Data[31447633], 31447634: { ...list.Data[31447634], AQ: 'Foggia Calcio' } }, // in both: this copy wins
+    };
+    const merged = mergeLists([football, rest]);
+    assert.equal(merged.Status, 1);
+    assert.deepEqual(merged.Data.map((e) => [e.AA, e.AQ]).sort(), [[31447632, 'Arsenal'], [31447633, 'VBK Klagenfurt'], [31447634, 'Foggia Calcio']]);
+    assert.deepEqual(upcomingMatches(merged, { sportNames }).sports, [{ id: 6046, name: 'Football', matches: 2 }, { id: 154830, name: 'Volleyball', matches: 1 }]);
+    assert.equal(mergeLists([{ Status: 0, Data: null }, rest]).Data.length, 2); // football's refused: the rest still comes
+    assert.throws(() => mergeLists([{ Status: 0 }, { Status: 2, Data: {} }]), /answered no match list \(Status 0\)/);
+    assert.throws(() => mergeLists([]), /answered no match list \(Status null\)/);
 });
 
 test('sport names come from /pc/AD017/<language>', () => {

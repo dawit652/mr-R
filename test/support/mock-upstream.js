@@ -32,9 +32,10 @@ const fixture = (i, status) => ({
 });
 
 // meribets' own API in its shapes of 12 Dec 2026 (matches.js), under MERIBETS_API_PATH (mock instances point
-// TARGET_API_BASE at it): /pc/AD009/0, the pre-match list of every sport keyed by event id - MERIBETS_FOOTBALL_MATCHES
-// football and MERIBETS_OTHER_MATCHES volleyball matches kicking off 1-30 hours from the call (in reverse order),
-// plus an outright and a match that has started, neither of them upcoming - and /pc/AD017/1, the sport names.
+// TARGET_API_BASE at it): the pre-match lists keyed by event id, split as meribets splits them - /pc/AD009/6046
+// football's (MERIBETS_FOOTBALL_MATCHES matches, an outright and a match that has started, neither of them upcoming;
+// Status 0 while setMeribetsFootball(false)), /pc/AD009/0 every other sport's (MERIBETS_OTHER_MATCHES volleyball
+// matches), all kicking off 1-30 hours from the call (in reverse order) - and /pc/AD017/1, the sport names.
 export const MERIBETS_API_PATH = '/api/meribets';
 export const MERIBETS_FOOTBALL = 6046;
 export const MERIBETS_FOOTBALL_MATCHES = 20;
@@ -102,7 +103,8 @@ function meribetsPrices(event, { live = false, all = false } = {}) {
     return prices;
 }
 
-function meribetsPrematchList(nowMs) {
+/** /pc/AD009/<sport>: football's pre-match list (6046) or every other sport's (0); without `sport`, every match of both. */
+function meribetsPrematchList(nowMs, sport = null) {
     const data = {};
     const count = MERIBETS_FOOTBALL_MATCHES + MERIBETS_OTHER_MATCHES;
     for (let i = 0; i < count; i++) {
@@ -116,7 +118,8 @@ function meribetsPrematchList(nowMs) {
     }
     data[23387260] = { AA: 23387260, AB: MERIBETS_FOOTBALL, AC: 22109, AE: 1, AI: nowMs + 200 * 86_400_000, AJ: true, AQ: 'World Cup 2027', AT: 'World Cup. Outright' };
     data[31999999] = { AA: 31999999, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: nowMs - 1_800_000, AJ: false, AQ: 'Started', AR: 'Already', AT: 'League 564' };
-    return { Status: 1, Data: data };
+    const wanted = Object.entries(data).filter(([, e]) => sport === null || (e.AB === MERIBETS_FOOTBALL) === (sport === MERIBETS_FOOTBALL));
+    return { Status: 1, Data: Object.fromEntries(wanted) };
 }
 
 const hasClearance = (req) => /(^|;\s*)cf_clearance=/.test(req.headers.cookie || '');
@@ -207,6 +210,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         feedMode: 'ok',        // ok | silent (subscribeToSports goes unanswered) | empty (answered without matches)
         forms: [],             // meribets' price calls: { path, form } - each POST's form, decrypted
         badForms: 0,           // POSTs whose form the mock meribets key did not open, or not in the site's encoding
+        meribetsFootball: true, // false: football's pre-match list answers Status 0, as the site might while it offers no football
         feedRequests: 0,       // subscribeToSports requests received
         lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
@@ -307,7 +311,9 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             case '/api/mock/live': return send(200, { enabled: true, matches: [fixture(0, 'LIVE')], at: Date.now() });
             case '/api/hold': return undefined; // never answered: a connection the page keeps open
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
-            case `${MERIBETS_API_PATH}/pc/AD009/0`: return send(200, meribetsPrematchList(Date.now()));
+            case `${MERIBETS_API_PATH}/pc/AD009/${MERIBETS_FOOTBALL}`:
+                return send(200, state.meribetsFootball ? meribetsPrematchList(Date.now(), MERIBETS_FOOTBALL) : { Status: 0, Data: null });
+            case `${MERIBETS_API_PATH}/pc/AD009/0`: return send(200, meribetsPrematchList(Date.now(), 0));
             case `${MERIBETS_API_PATH}/pc/AD017/1`: return send(200, { Status: 1, Data: { [MERIBETS_FOOTBALL]: 'Football', [MERIBETS_VOLLEYBALL]: 'Volleyball' } });
             case `${MERIBETS_API_PATH}/pc/AD021/1`: return send(200, { Status: 1, Data: MERIBETS_MARKET_NAMES });
             case `${MERIBETS_API_PATH}/dc/font/circlesvg`:
@@ -440,6 +446,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setRefuseSockets: (on) => { state.refuseSockets = on; },
         setSocketMenu: (on) => { state.socketMenu = on; },
         setFeedMode: (mode) => { state.feedMode = mode; },
+        setMeribetsFootball: (on) => { state.meribetsFootball = on; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
         hits: (key) => state.hits[key] || 0,

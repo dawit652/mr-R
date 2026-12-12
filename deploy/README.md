@@ -134,9 +134,10 @@ is a second, Digitain one): sessions load its pre-match page `/sport/pregame?vie
 `/sport/live` by the page's own link - loaded directly, that address shows no sportsbook. All its data
 comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
 
-- **GET, through `/api/fetch`:** `/pc/AD009/0` every pre-match match (`/pc/AD009/6046` football only),
-  and the names: `/pc/AD017/1` sports, `/pc/AD019/1` leagues, `/pc/AD020/1` teams, `/pc/AD021/1`
-  markets, `/lc/AD022/1` outcomes (`1` is English).
+- **GET, through `/api/fetch`:** the pre-match matches in two lists - `/pc/AD009/6046` football,
+  `/pc/AD009/0` every other sport (the site's pages ask for both) - and the names: `/pc/AD017/1`
+  sports, `/pc/AD019/1` leagues, `/pc/AD020/1` teams, `/pc/AD021/1` markets, `/lc/AD022/1` outcomes
+  (`1` is English).
 - **POST - `/api/fetch` can't make them, `GET /api/odds` does (below):** `/lc/AD009` the live matches,
   `/pc/AD028` and `/lc/AD028` the main prices of the matches asked for, `/pc/AD029` all of an upcoming
   match's markets (a live one's: `GET /lc/AD029/<id>`). Their bodies are form data encrypted with
@@ -152,8 +153,8 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
   `AQ` market, `AP` line, `AT` selection name with placeholders (`Over ({h})`, `{t1}`), `AE` line value,
   `AS` handicap, `AG` price, `AC`/`AD` market/selection open - the rest is in `odds.js`.
 - **No results anywhere** - no page, no API call: `GET /api/results` (below) collects them.
-- **Upcoming matches:** `GET /api/matches` (below) serves `/pc/AD009/0` with names. **Odds:** `GET /api/odds`
-  (below) makes the encrypted price calls as the site's pages make them.
+- **Upcoming matches:** `GET /api/matches` (below) serves both pre-match lists with names.
+  **Odds:** `GET /api/odds` (below) makes the encrypted price calls as the site's pages make them.
 
 Once it runs, watch `GET /health` for a while: sessions rebuilt every few minutes with
 `session.websocket.stale` mean the site's sockets stay quiet longer than `WS_STALE_SEC` (120) - raise
@@ -161,10 +162,13 @@ it, or set 0.
 
 ### Upcoming matches: GET /api/matches
 
-Every match meribets lists that has not started yet, from its own pre-match list (`/pc/AD009/0`, every
-sport) with the sport names of `/pc/AD017/1`. However often it is read, the proxy asks the site for the
-list at most once a minute: it is cached 60 s, and served up to 10 minutes old while the site is
-unavailable (longer during a 403/429 pause, `PAUSE_STALE_MAX_MIN`). The filters pick from that one list.
+Every match meribets lists that has not started yet, from its own pre-match lists - football's
+(`/pc/AD009/6046`) and every other sport's (`/pc/AD009/0`), merged as the site's pages merge them - with
+the sport names of `/pc/AD017/1`. However often it is read, the proxy asks the site for each list at
+most once a minute: they are cached 60 s, and served up to 10 minutes old while the site is unavailable
+(longer during a 403/429 pause, `PAUSE_STALE_MAX_MIN`). The filters pick from them. Should the site
+answer football's list with no list (as it might while it offers no football), the other sports still
+come.
 
 ```bash
 curl -s "127.0.0.1:8080/api/matches?sport=6046&limit=50"     # the next 50 football matches
@@ -183,12 +187,13 @@ curl -s "127.0.0.1:8080/api/matches?from=2026-12-13T00:00:00Z&to=2026-12-14T00:0
   answer lists every sport in the time range with its id and number of matches. `from=` / `to=` are
   kickoff times, ISO 8601 or epoch milliseconds. `limit=` 1-5000 (default 500), `offset=` to page on
   while `more` is true.
-- `updatedAt`: when the list came from the site. `X-Cache` says whether this answer asked the site
-  (`MISS`) or reused its answer (`HIT`; `STALE` with `X-Stale-Reason` while the site is unavailable);
-  `&fresh=1` asks again. The list as the site sent it: `/api/fetch?endpoint=/pc/AD009/0` (same cache).
-- Only what is known of the list's codes is served: no country names (`countryId` only). Outrights
-  ("World Cup 2027") are left out, and so are matches the list already shows as started. The same list
-  also gives `/api/results` the names of these matches for when they end.
+- `updatedAt`: when the lists came from the site (the older one's time). `X-Cache` says whether this
+  answer asked the site (`MISS`) or reused its answers (`HIT`; `STALE` with `X-Stale-Reason` while the
+  site is unavailable); `&fresh=1` asks again. The lists as the site sent them:
+  `/api/fetch?endpoint=/pc/AD009/6046` and `/api/fetch?endpoint=/pc/AD009/0` (same cache).
+- Only what is known of the lists' codes is served: no country names (`countryId` only). Outrights
+  ("World Cup 2027") are left out, and so are matches the lists already show as started. The same lists
+  also give `/api/results` the names of these matches for when they end.
 - `&odds=1` adds each match's main odds, as `GET /api/odds` gives them (below): `markets` on every
   match (`[]` when the site has no prices for it) and `oddsUpdatedAt`; `limit=` is then 1-50, default 20.
 - `MATCHES_ENABLED=off` turns it off (`404`); on by default only for meribets.

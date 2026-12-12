@@ -16,7 +16,7 @@ import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 import { ResultsBook, resultsSourceOf } from './results.js';
-import { EVENT_PREMATCH, MATCH_LIST_PATH, SPORT_NAMES_PATH, listEvent, listEvents, sportNamesOf, upcomingMatches } from './matches.js';
+import { EVENT_PREMATCH, MATCH_LIST_PATHS, SPORT_NAMES_PATH, listEvent, listEvents, mergeLists, sportNamesOf, upcomingMatches } from './matches.js';
 import {
     ALL_ODDS_PATH, BATCH, FORM_TYPE, KEYS_PATH, LIVE_ALL_ODDS_PATH, LIVE_LIST_PATH, MAIN_ODDS_PATH, MARKET_NAMES_PATH,
     decryptAnswer, eventMarkets, formEncode, marketNamesOf, oddsByEvent, parseKeys, requestBody,
@@ -1994,9 +1994,31 @@ function entryJson(entry) {
     return parsedBodies.get(entry);
 }
 
+/** One answer for several cached ones: X-Cache STALE if any is, else MISS, else COALESCED, else HIT; the oldest copy's time. */
+function combined(answers) {
+    const states = new Set(answers.map((a) => a.state));
+    return {
+        state: ['STALE', 'MISS', 'COALESCED'].find((state) => states.has(state)) || 'HIT',
+        storedAt: answers.length ? Math.min(...answers.map((a) => a.entry.storedAt)) : null,
+        staleReason: answers.find((a) => a.staleReason)?.staleReason ?? null,
+        via: answers.find((a) => a.entry.via)?.entry.via ?? null,
+    };
+}
+
+/** X-Cache, X-Stale-Reason and X-Proxy for an answer made of cached ones (combined). */
+function sendCacheHeaders(res, info) {
+    res.set('X-Cache', info.state);
+    if (info.staleReason) res.set('X-Stale-Reason', staleReasonHeader(info.staleReason));
+    if (PROXY_MODE !== 'direct' && info.via) res.set('X-Proxy', info.via);
+}
+
+/** The site's pre-match lists (football's, then every other sport's: matches.js), through the cache, in that order. */
+const prematchLists = ({ fresh = false, deadline }) => Promise.all(MATCH_LIST_PATHS.map((path) => cachedApi(resolveApiUrl(path), { fresh, deadline })));
+
 // GET /api/matches?sport=<id>&league=<id>&country=<id>&from=<time>&to=<time>&limit=&offset=   -> meribets' upcoming
-// matches (matches.js), by kickoff: { updatedAt, total, offset, more, sports, matches }. One list of every sport, asked
-// for at most once a minute (CACHE_RULES), which the filters pick from. Times: ISO 8601 or epoch milliseconds.
+// matches (matches.js), by kickoff: { updatedAt, total, offset, more, sports, matches }. The site's two pre-match lists
+// (football's and the rest), each asked for at most once a minute (CACHE_RULES), merged; the filters pick from them.
+// Times: ISO 8601 or epoch milliseconds.
 // &odds=1 adds each match's main markets as GET /api/odds gives them (`markets`, [] without prices; &lines=all for every
 // line, not only the main one) and `oddsUpdatedAt`, for at most MAX_ODDS_MATCHES matches: limit then defaults to 20.
 app.get('/api/matches', async (req, res) => {
@@ -2027,15 +2049,17 @@ app.get('/api/matches', async (req, res) => {
             logEvery(10 * 60_000, 'matches-sports', logWarn, `[matches] no sport names (${SPORT_NAMES_PATH}): ${err.message}`);
             return null;
         });
-        const list = await cachedApi(resolveApiUrl(MATCH_LIST_PATH), { fresh: wantsFresh(req), deadline });
+        const lists = await prematchLists({ fresh: wantsFresh(req), deadline });
+        const list = combined(lists);
         const sportNames = new Map(results.sports);
         const namesAnswer = await names;
         if (namesAnswer) for (const [id, name] of sportNamesOf(entryJson(namesAnswer.entry))) sportNames.set(id, name);
         let page;
         try {
-            page = upcomingMatches(entryJson(list.entry), { sportNames, sportId, leagueId, countryId, fromMs, toMs, limit, offset });
+            const merged = mergeLists(lists.map((answer) => entryJson(answer.entry)));
+            page = upcomingMatches(merged, { sportNames, sportId, leagueId, countryId, fromMs, toMs, limit, offset });
         } catch (err) {
-            throw new HttpError(502, `${err.message} - see GET /api/fetch?endpoint=${MATCH_LIST_PATH}`);
+            throw new HttpError(502, `${err.message} - the site's lists: ${MATCH_LIST_PATHS.map((path) => `/api/fetch?endpoint=${path}`).join(', ')}`);
         }
         let odds = null;
         if (withOdds && page.matches.length) {
@@ -2047,11 +2071,9 @@ app.get('/api/matches', async (req, res) => {
             }
             odds = answer;
         }
-        res.set('X-Cache', list.state);
-        if (list.staleReason) res.set('X-Stale-Reason', staleReasonHeader(list.staleReason));
-        if (PROXY_MODE !== 'direct' && list.entry.via) res.set('X-Proxy', list.entry.via);
+        sendCacheHeaders(res, list);
         if (odds) res.set('X-Odds-Cache', odds.state);
-        res.json({ updatedAt: iso(list.entry.storedAt), ...(withOdds ? { oddsUpdatedAt: iso(odds?.storedAt) } : {}), ...page });
+        res.json({ updatedAt: iso(list.storedAt), ...(withOdds ? { oddsUpdatedAt: iso(odds?.storedAt) } : {}), ...page });
     } catch (err) {
         sendError(res, err);
     }
@@ -2096,23 +2118,6 @@ async function getFromSite(path, { deadline, fresh = false }) {
     return cachedApi(resolveApiUrl(path), { fresh, deadline, request: { keys: await siteKeys(deadline) } });
 }
 
-/** One answer for several cached ones: X-Cache STALE if any is, else MISS, else COALESCED, else HIT; the oldest copy's time. */
-function combined(answers) {
-    const states = new Set(answers.map((a) => a.state));
-    return {
-        state: ['STALE', 'MISS', 'COALESCED'].find((state) => states.has(state)) || 'HIT',
-        storedAt: answers.length ? Math.min(...answers.map((a) => a.entry.storedAt)) : null,
-        staleReason: answers.find((a) => a.staleReason)?.staleReason ?? null,
-        via: answers.find((a) => a.entry.via)?.entry.via ?? null,
-    };
-}
-
-function sendOddsHeaders(res, info) {
-    res.set('X-Cache', info.state);
-    if (info.staleReason) res.set('X-Stale-Reason', staleReasonHeader(info.staleReason));
-    if (PROXY_MODE !== 'direct' && info.via) res.set('X-Proxy', info.via);
-}
-
 function readPrices(entry, path) {
     try {
         return oddsByEvent(entryJson(entry));
@@ -2146,27 +2151,51 @@ async function marketNames(deadline) {
     }
 }
 
-const eventsOf = new WeakMap(); // cache entry of a match list -> Map(id -> matches.js listEvent)
-/** A match list's matches by id, from `answer()` - null when there is none to be had: teams then read "Team 1". */
-async function matchesById(answer, what) {
-    try {
-        const { entry } = await answer();
-        if (!eventsOf.has(entry)) {
-            const byId = new Map();
+const eventsOf = new WeakMap(); // cache entry of a match list -> Map(id -> matches.js listEvent), null for no list
+/** A cached match list's matches by id - null when the site's answer is no list. */
+function eventsById(entry) {
+    if (!eventsOf.has(entry)) {
+        let byId = new Map();
+        try {
             for (const raw of listEvents(entryJson(entry))) {
                 const e = listEvent(raw);
                 if (e) byId.set(e.id, e);
             }
-            eventsOf.set(entry, byId);
+        } catch {
+            byId = null; // not JSON, or not a list (Status other than 1)
         }
-        return eventsOf.get(entry);
+        eventsOf.set(entry, byId);
+    }
+    return eventsOf.get(entry);
+}
+
+/**
+ * Upcoming matches by id, from the site's pre-match lists merged as its pages merge them (one it answers with no list,
+ * as it might football's while it offers no football, is left out) - null when they can't be had: then which matches
+ * are upcoming is not known, and teams read "Team 1" / "Team 2".
+ */
+async function upcomingById(deadline) {
+    try {
+        const lists = (await prematchLists({ deadline })).map((answer) => eventsById(answer.entry)).filter(Boolean);
+        if (!lists.length) throw new Error('the site answered no match list');
+        return lists.length === 1 ? lists[0] : new Map(lists.flatMap((byId) => [...byId]));
     } catch (err) {
-        logEvery(10 * 60_000, `odds-${what}`, logWarn, `[odds] no ${what} list for match names: ${err.message}`);
+        logEvery(10 * 60_000, 'odds-upcoming', logWarn, `[odds] no upcoming lists for match names: ${err.message}`);
         return null;
     }
 }
-const upcomingById = (deadline) => matchesById(() => cachedApi(resolveApiUrl(MATCH_LIST_PATH), { deadline }), 'upcoming');
-const liveById = (deadline) => matchesById(() => postToSite(LIVE_LIST_PATH, {}, { deadline }), 'live');
+
+/** Live matches by id, from the site's live list - null when it can't be had. */
+async function liveById(deadline) {
+    try {
+        const byId = eventsById((await postToSite(LIVE_LIST_PATH, {}, { deadline })).entry);
+        if (!byId) throw new Error('the site answered no match list');
+        return byId;
+    } catch (err) {
+        logEvery(10 * 60_000, 'odds-live', logWarn, `[odds] no live list for match names: ${err.message}`);
+        return null;
+    }
+}
 
 const matchView = (id, e) => ({
     id, sportId: e?.sportId ?? null, leagueId: e?.leagueId ?? null, league: e?.league ?? null, countryId: e?.countryId ?? null,
@@ -2202,7 +2231,7 @@ app.get('/api/odds', async (req, res) => {
             const e = upcoming?.get(id);
             matches.push({ ...matchView(id, e), markets: eventMarkets(prices, { marketNames: names, home: e?.home, away: e?.away, lines }) });
         }
-        sendOddsHeaders(res, odds);
+        sendCacheHeaders(res, odds);
         res.json({ updatedAt: iso(odds.storedAt), matches, missing });
     } catch (err) {
         sendError(res, err);
@@ -2211,7 +2240,7 @@ app.get('/api/odds', async (req, res) => {
 
 // GET /api/odds/<id>?lines=all|main&live=1|0   -> every market of one match: { updatedAt, live, match, markets }. An
 // upcoming match is asked for by POST /pc/AD029, a live one by GET /lc/AD029/<id> (kept 5s); which one it is comes from
-// the match lists (live=1 / live=0 says it instead). 404 when the site lists it as neither.
+// the match lists (live=1 / live=0 says it instead). 404 when the site's lists, all of them read, have it as neither.
 app.get('/api/odds/:id', async (req, res) => {
     if (!config.ODDS_ENABLED) return oddsOff(res);
     const id = intParam(req.params.id, { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: NaN });
@@ -2232,10 +2261,10 @@ app.get('/api/odds/:id', async (req, res) => {
             const liveMatch = current?.get(id) ?? null;
             if (liveMatch) [match, isLive] = [liveMatch, true];
             else if (isLive === null) {
-                if (upcoming || current) {
+                if (upcoming && current) {
                     return res.status(404).json({ error: `the site lists no upcoming or live match ${id} - GET /api/matches lists the upcoming ones` });
                 }
-                isLive = false; // neither list to go by: ask as for an upcoming match
+                isLive = false; // a list missing, so it might be in that one: ask as for an upcoming match
             }
         }
         const answer = isLive
@@ -2243,7 +2272,7 @@ app.get('/api/odds/:id', async (req, res) => {
             : await postToSite(ALL_ODDS_PATH, [id], { deadline, fresh });
         const prices = readPrices(answer.entry, isLive ? LIVE_ALL_ODDS_PATH : ALL_ODDS_PATH).get(id) ?? [];
         const markets = eventMarkets(prices, { marketNames: await names, home: match?.home, away: match?.away, lines });
-        sendOddsHeaders(res, combined([answer]));
+        sendCacheHeaders(res, combined([answer]));
         res.json({ updatedAt: iso(answer.entry.storedAt), live: isLive, match: matchView(id, match), markets });
     } catch (err) {
         sendError(res, err);
