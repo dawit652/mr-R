@@ -1,9 +1,10 @@
 // Fake meribets.com for `node test.js --mock` (no live network calls): a Next.js-style site whose /sport/digitain page
 // loads JSON from its own /api/ routes, behind a Cloudflare-style challenge; the same API on a second port
 // (cross-origin, for TARGET_API_BASE on another host); and HTTP forward proxies (Basic auth) - each switchable
-// into failure modes, with counters the checks read. meribets' real sports endpoint isn't identified yet
-// (node scripts/discover.js), so the match list is a sample on an obviously fake path - not meribets' API, only JSON
-// the proxy passes through: /api/mock/matches?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures, pagination }.
+// into failure modes, with counters the checks read. Most checks use a sample match list on an obviously fake path, only
+// JSON the proxy passes through: /api/mock/matches?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures,
+// pagination }. GET /api/matches is checked against meribets' own pre-match list and sport names, in its shapes, under
+// MERIBETS_API_PATH.
 // The page also gets matches over a WebSocket (SOCKET_PATH) in pissbett1's protocol (wss://sp.pissbett1.com/uws-player),
 // which /api/ws/messages and the sports feed (feed.js) are tested against.
 import http from 'node:http';
@@ -29,6 +30,33 @@ const fixture = (i, status) => ({
     minute: status === 'FINISHED' ? 90 : status === 'LIVE' ? 30 + (i % 50) : null,
     odds: ['1', 'X', '2', '1X', 'X2', '12', 'O2.5', 'U2.5'].map((pick, n) => ({ market: n < 3 ? '1X2' : n < 6 ? 'DC' : 'OU', pick, price: 1.2 + ((i + n) % 9) / 3 })),
 });
+
+// meribets' own API in its shapes of 12 Dec 2026 (matches.js), under MERIBETS_API_PATH (mock instances point
+// TARGET_API_BASE at it): /pc/AD009/0, the pre-match list of every sport keyed by event id - MERIBETS_FOOTBALL_MATCHES
+// football and MERIBETS_OTHER_MATCHES volleyball matches kicking off 1-30 hours from the call (in reverse order),
+// plus an outright and a match that has started, neither of them upcoming - and /pc/AD017/1, the sport names.
+export const MERIBETS_API_PATH = '/api/meribets';
+export const MERIBETS_FOOTBALL = 6046;
+export const MERIBETS_FOOTBALL_MATCHES = 20;
+export const MERIBETS_OTHER_MATCHES = 10;
+const MERIBETS_VOLLEYBALL = 154830;
+
+function meribetsPrematchList(nowMs) {
+    const data = {};
+    const count = MERIBETS_FOOTBALL_MATCHES + MERIBETS_OTHER_MATCHES;
+    for (let i = 0; i < count; i++) {
+        const football = i < MERIBETS_FOOTBALL_MATCHES;
+        const id = 31_000_000 + i;
+        const league = football ? 564 + (i % 3) : 1421;
+        data[id] = {
+            AA: id, AB: football ? MERIBETS_FOOTBALL : MERIBETS_VOLLEYBALL, AC: league, AD: football ? 97257 : 9722, AE: 1,
+            AI: nowMs + (count - i) * 3_600_000, AJ: false, AQ: `Home ${i}`, AR: `Away ${i}`, AT: `League ${league}`,
+        };
+    }
+    data[23387260] = { AA: 23387260, AB: MERIBETS_FOOTBALL, AC: 22109, AE: 1, AI: nowMs + 200 * 86_400_000, AJ: true, AQ: 'World Cup 2027', AT: 'World Cup. Outright' };
+    data[31999999] = { AA: 31999999, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: nowMs - 1_800_000, AJ: false, AQ: 'Started', AR: 'Already', AT: 'League 564' };
+    return { Status: 1, Data: data };
+}
 
 const hasClearance = (req) => /(^|;\s*)cf_clearance=/.test(req.headers.cookie || '');
 
@@ -206,6 +234,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             case '/api/mock/live': return send(200, { enabled: true, matches: [fixture(0, 'LIVE')], at: Date.now() });
             case '/api/hold': return undefined; // never answered: a connection the page keeps open
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
+            case `${MERIBETS_API_PATH}/pc/AD009/0`: return send(200, meribetsPrematchList(Date.now()));
+            case `${MERIBETS_API_PATH}/pc/AD017/1`: return send(200, { Status: 1, Data: { [MERIBETS_FOOTBALL]: 'Football', [MERIBETS_VOLLEYBALL]: 'Volleyball' } });
             default: return send(404, { error: 'Not found' });
         }
     }

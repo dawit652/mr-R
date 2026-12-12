@@ -26,6 +26,7 @@ test('defaults match the documented values', () => {
     assert.equal(c.RESULTS_ENABLED, true);
     assert.equal(c.RESULTS_KEEP_MS, 48 * 3_600_000);
     assert.equal(c.RESULTS_FILE, path.join(ROOT, '.proxy-state', 'results.json'));
+    assert.equal(c.MATCHES_ENABLED, true);
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
     assert.equal(c.WS_BUFFER_BYTES, 20 * 1024 * 1024);
     assert.equal(c.WS_STALE_MS, 120_000);
@@ -73,12 +74,15 @@ test('target settings: the API base follows TARGET_ORIGIN; the home URL joins or
     assert.equal(c.TARGET_API_BASE, 'http://127.0.0.1:9911');
 });
 
-test("meribets' pages, API host and results are the defaults only while TARGET_ORIGIN is meribets", () => {
+test("meribets' pages, API host, results and matches are the defaults only while TARGET_ORIGIN is meribets", () => {
     const other = loadConfig({ TARGET_ORIGIN: 'https://pissbett1.com' });
     assert.equal(other.TARGET_HOME_URL, 'https://pissbett1.com/');
     assert.deepEqual(other.TARGET_THEN_PATHS, []);
     assert.equal(other.TARGET_API_BASE, 'https://pissbett1.com');
     assert.equal(other.RESULTS_ENABLED, false);
+    assert.equal(other.MATCHES_ENABLED, false);
+    assert.equal(loadConfig({ TARGET_ORIGIN: 'https://pissbett1.com', MATCHES_ENABLED: 'on' }).MATCHES_ENABLED, true);
+    assert.equal(loadConfig({ MATCHES_ENABLED: 'off' }).MATCHES_ENABLED, false);
     assert.equal(loadConfig({ TARGET_ORIGIN: 'https://pissbett1.com', RESULTS_ENABLED: 'on' }).RESULTS_ENABLED, true);
     const set = loadConfig({ TARGET_THEN_PATHS: '/sport/upcoming', RESULTS_ENABLED: 'off', RESULTS_KEEP_HOURS: '6', RESULTS_FILE: 'x/r.json' });
     assert.deepEqual(set.TARGET_THEN_PATHS, ['/sport/upcoming']);

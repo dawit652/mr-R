@@ -19,7 +19,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FEED_LEAGUES, FEED_MATCHES, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream } from './test/support/mock-upstream.js';
+import {
+    FEED_LEAGUES, FEED_MATCHES, MERIBETS_API_PATH, MERIBETS_FOOTBALL, MERIBETS_FOOTBALL_MATCHES, MERIBETS_OTHER_MATCHES, PAGE_CALLS,
+    SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
+} from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -622,6 +625,58 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     proxy.kill();
 }
 
+async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
+    console.log("\n===== mock: upcoming matches from meribets' pre-match list (GET /api/matches) =====");
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    const proxy = launch('matches', ports.instances[7], {
+        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'on', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (MATCHES_ENABLED=on, TARGET_API_BASE at the mock meribets API)')) return proxy.kill();
+    const listKey = `${MERIBETS_API_PATH}/pc/AD009/0`;
+    const namesKey = `${MERIBETS_API_PATH}/pc/AD017/1`;
+    const total = MERIBETS_FOOTBALL_MATCHES + MERIBETS_OTHER_MATCHES;
+
+    section('every upcoming match, by kickoff, with sport names');
+    const all = await c.get('/api/matches');
+    const kickoffs = (all.body?.matches ?? []).map((m) => Date.parse(m.kickoff));
+    check(all.status === 200 && all.body?.total === total && all.body.matches.length === total && all.cache === 'MISS',
+        `/api/matches -> ${all.status}, ${all.body?.total} matches (expected ${total}: no outright, no started match), X-Cache ${all.cache}`);
+    check(kickoffs.every((k, i) => i === 0 || k >= kickoffs[i - 1]), 'sorted by kickoff');
+    const first = all.body?.matches?.[0];
+    check(first?.home === `Home ${total - 1}` && first.sport === 'Volleyball' && first.league === 'League 1421' && typeof first.id === 'number',
+        `first match: ${JSON.stringify(first)}`);
+    check(JSON.stringify(all.body?.sports) === JSON.stringify([
+        { id: MERIBETS_FOOTBALL, name: 'Football', matches: MERIBETS_FOOTBALL_MATCHES }, { id: 154830, name: 'Volleyball', matches: MERIBETS_OTHER_MATCHES },
+    ]), `sports: ${JSON.stringify(all.body?.sports)}`);
+    check(upstream.hits(listKey) === 1 && upstream.hits(namesKey) === 1, `the site was asked once for the list and once for sport names (${upstream.hits(listKey)}, ${upstream.hits(namesKey)})`);
+    check(typeof all.body?.updatedAt === 'string' && Math.abs(Date.now() - Date.parse(all.body.updatedAt)) < 60_000, `updatedAt ${all.body?.updatedAt}`);
+    let known = 0;
+    for (const giveUpAt = Date.now() + 10_000; Date.now() < giveUpAt; await sleep(250)) {
+        known = (await c.json('/health')).results?.knownEvents ?? 0;
+        if (known >= total + 1) break;
+    }
+    check(known === total + 1, `results.js learned the names from the same list: ${known} events known (expected ${total + 1}: the started match too, no outright)`);
+
+    section('filters and paging come from the cached list');
+    const football = await c.get(`/api/matches?sport=${MERIBETS_FOOTBALL}&limit=5`);
+    check(football.status === 200 && football.cache === 'HIT' && football.body?.total === MERIBETS_FOOTBALL_MATCHES && football.body.more === true
+        && football.body.matches.length === 5 && football.body.matches.every((m) => m.sportId === MERIBETS_FOOTBALL),
+    `?sport=${MERIBETS_FOOTBALL}&limit=5 -> ${football.status}, ${football.body?.matches?.length} of ${football.body?.total}, more=${football.body?.more}, X-Cache ${football.cache}`);
+    const from = new Date(Date.now() + 9.5 * 3_600_000).toISOString();
+    const to = new Date(Date.now() + 20.5 * 3_600_000).toISOString();
+    const windowed = await c.get(`/api/matches?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+    check(windowed.status === 200 && windowed.body?.total === 11, `?from=+9.5h&to=+20.5h -> ${windowed.body?.total} matches (expected 11, kicking off 10-20 h ahead)`);
+    const viaFetch = await c.api('/pc/AD009/0');
+    check(viaFetch.status === 200 && viaFetch.cache === 'HIT' && upstream.hits(listKey) === 1,
+        `/api/fetch?endpoint=/pc/AD009/0 shares the cache rule -> X-Cache ${viaFetch.cache}, list asked for ${upstream.hits(listKey)} time(s)`);
+    for (const bad of ['?sport=football', '?limit=0', '?from=yesterday', '?from=1797091200']) {
+        const r = await c.get(`/api/matches${bad}`);
+        check(r.status === 400, `/api/matches${bad} -> ${r.status} (expected 400)`);
+    }
+    proxy.kill();
+}
+
 async function mockBackoff({ upstream, launch, direct, ports }) {
     console.log('\n===== mock: 403 backoff sequence and pause =====');
     const steps = [500, 1500, 6000];
@@ -895,7 +950,7 @@ async function runMock() {
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28],
     };
     console.log(`Mock run: fake meribets.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
@@ -917,7 +972,8 @@ async function runMock() {
     const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
-        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
+        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockBackoff, mockProxyPool, mockPersistence,
+            mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {

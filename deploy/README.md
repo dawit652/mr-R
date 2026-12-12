@@ -77,9 +77,9 @@ Three settings in `proxy.env` say which site the proxy serves. Restart after cha
 | `TARGET_HOME_PATH` | `/sport/pregame?view=3` (meribets), else `/` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
 | `TARGET_API_BASE` | `https://api.meribets.com` (meribets), else `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://api.example.com/v1`); endpoints can't leave it. |
 
-The meribets defaults - these two, `TARGET_THEN_PATHS=/sport/live` and `RESULTS_ENABLED=on` - apply
-only while `TARGET_ORIGIN` is `https://www.meribets.com`; another site starts from `/`, stays there,
-calls its own origin and collects no results unless they are set.
+The meribets defaults - these two, `TARGET_THEN_PATHS=/sport/live`, `RESULTS_ENABLED=on` and
+`MATCHES_ENABLED=on` - apply only while `TARGET_ORIGIN` is `https://www.meribets.com`; another site
+starts from `/`, stays there, calls its own origin and serves no matches or results unless they are set.
 
 When the target changes, comment out the previous site's `CACHE_SPORTS_PREFIX` in `proxy.env` until
 step 3 below: a prefix that belonged to the old site could match an unrelated path on the new one.
@@ -149,10 +149,48 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
   2 live, 3 finished), `AI` kickoff (ms), `AQ`/`AR` home/away, `AT` league name. Prices: `AA` match,
   `AQ` market, `AT` outcome, `AE` line, `AG` price (0 with `AC` false: suspended).
 - **No results anywhere** - no page, no API call: `GET /api/results` (below) collects them.
+- **Upcoming matches:** `GET /api/matches` (below) serves `/pc/AD009/0` with names. **Odds:** none yet -
+  the price calls are the encrypted POSTs above, which the proxy cannot make (see "Upcoming matches").
 
 Once it runs, watch `GET /health` for a while: sessions rebuilt every few minutes with
 `session.websocket.stale` mean the site's sockets stay quiet longer than `WS_STALE_SEC` (120) - raise
 it, or set 0.
+
+### Upcoming matches: GET /api/matches
+
+Every match meribets lists that has not started yet, from its own pre-match list (`/pc/AD009/0`, every
+sport) with the sport names of `/pc/AD017/1`. However often it is read, the proxy asks the site for the
+list at most once a minute: it is cached 60 s, and served up to 10 minutes old while the site is
+unavailable (longer during a 403/429 pause, `PAUSE_STALE_MAX_MIN`). The filters pick from that one list.
+
+```bash
+curl -s "127.0.0.1:8080/api/matches?sport=6046&limit=50"     # the next 50 football matches
+curl -s "127.0.0.1:8080/api/matches?from=2026-12-13T00:00:00Z&to=2026-12-14T00:00:00Z"   # kicking off on 13 Dec (UTC)
+```
+
+```json
+{ "updatedAt": "2026-12-12T18:30:08.000Z", "total": 1, "offset": 0, "more": false,
+  "sports": [ { "id": 6046, "name": "Football", "matches": 1 } ],
+  "matches": [ { "id": 31447631, "sportId": 6046, "sport": "Football", "leagueId": 564, "league": "EFL Cup",
+                 "countryId": 97257, "home": "Manchester City", "away": "Bradford City",
+                 "kickoff": "2026-12-12T19:00:00.000Z" } ] }
+```
+
+- By kickoff, then id. `sport=`, `league=`, `country=` take ids (football 6046): `sports` in the
+  answer lists every sport in the time range with its id and number of matches. `from=` / `to=` are
+  kickoff times, ISO 8601 or epoch milliseconds. `limit=` 1-5000 (default 500), `offset=` to page on
+  while `more` is true.
+- `updatedAt`: when the list came from the site. `X-Cache` says whether this answer asked the site
+  (`MISS`) or reused its answer (`HIT`; `STALE` with `X-Stale-Reason` while the site is unavailable);
+  `&fresh=1` asks again. The list as the site sent it: `/api/fetch?endpoint=/pc/AD009/0` (same cache).
+- Only what is known of the list's codes is served: no country names (`countryId` only). Outrights
+  ("World Cup 2027") are left out, and so are matches the list already shows as started. The same list
+  also gives `/api/results` the names of these matches for when they end.
+- **No odds yet.** meribets asks for prices by POST with encrypted bodies (`/pc/AD028` main prices,
+  `/pc/AD029` all of a match's markets), which the proxy cannot make. Adding them means working out that
+  request format on the live site, from a machine meribets serves: it refuses some regions ("due to
+  regional legal restrictions").
+- `MATCHES_ENABLED=off` turns it off (`404`); on by default only for meribets.
 
 ### Finished matches: GET /api/results
 
@@ -418,6 +456,7 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 |---|---|
 | `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
 | `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
+| `GET /api/matches?sport=<id>&from=<time>&to=<time>` | Upcoming matches by kickoff, with sport, league and team names ("Upcoming matches" above) |
 | `GET /api/results?since=<next>&sport=<id>` | Finished matches with their final scores, as the session pages saw them end ("Finished matches" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
 | `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, or no sports-feed snapshot for `FEED_STALE_MIN` - see `feed`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |

@@ -16,6 +16,7 @@ import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 import { ResultsBook, resultsSourceOf } from './results.js';
+import { MATCH_LIST_PATH, SPORT_NAMES_PATH, sportNamesOf, upcomingMatches } from './matches.js';
 import zlibDebug from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
@@ -1422,6 +1423,11 @@ const CACHE_RULES = [
     // The sports endpoint. Placeholder until `node scripts/discover.js` has shown which one it is: set
     // CACHE_SPORTS_PREFIX (and CACHE_SPORTS_TTL_MS / CACHE_SPORTS_STALE_MS) in proxy.env. Off while the prefix is empty.
     { prefix: config.CACHE_SPORTS_PREFIX, ttlMs: config.CACHE_SPORTS_TTL_MS, staleMs: config.CACHE_SPORTS_STALE_MS },
+    // meribets' match lists and sport names, which GET /api/matches reads (matches.js) - and /api/fetch with them.
+    ...(config.MATCHES_ENABLED ? [
+        { prefix: '/pc/AD009/', ttlMs: 60_000, staleMs: 10 * 60_000 },
+        { prefix: '/pc/AD017/', ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
+    ] : []),
     // Rules for further endpoints go here. TTLs by how fast the data changes, as used for the previous target:
     // { prefix: '/api/...', ttlMs: 10_000, staleMs: 2 * 60_000 },            // live lists (prematch events)
     // { prefix: '/api/...', ttlMs: 5 * 60_000, staleMs: 60 * 60_000 },       // lobbies, catalogs
@@ -1782,27 +1788,23 @@ app.get('/metrics', (req, res) => {
     });
 });
 
-// GET /api/fetch?endpoint=/api/...   -> TARGET_API_BASE + endpoint   (&fresh=1 skips the cache)
-app.get('/api/fetch', async (req, res) => {
+/**
+ * TARGET_API_BASE + endpoint (`url`) through the cache: { entry, state, staleReason }. `state` is HIT, MISS or COALESCED
+ * (a call already in flight answered it), or STALE - a copy past its TTL standing in while upstream is unavailable,
+ * with `staleReason` saying why. Throws HttpError when upstream fails and no cached copy may stand in.
+ */
+async function cachedApi(url, { fresh = false, deadline }) {
     const t0 = Date.now();
-    const deadline = t0 + REQUEST_TIMEOUT_MS;
-    let url;
-    try {
-        url = resolveApiUrl(req.query.endpoint);
-    } catch (err) {
-        return sendError(res, err);
-    }
     const key = url.href;
     const endpointKey = url.pathname;
     const rule = ruleFor(url);
-    const fresh = req.query.fresh === '1' || /no-cache/i.test(req.get('cache-control') || '');
     telemetry.request(endpointKey);
 
     const cached = rule && !fresh ? cacheLookup(key) : null;
     if (cached?.fresh) {
         cache.hits++;
         telemetry.cache(endpointKey, 'HIT');
-        return sendEntry(res, cached.entry, 'HIT');
+        return { entry: cached.entry, state: 'HIT' };
     }
 
     try {
@@ -1825,7 +1827,7 @@ app.get('/api/fetch', async (req, res) => {
         const entry = await untilDeadline(shared, deadline);
         const how = state === 'MISS' ? `MISS, credentials: ${entry.credentials}` : state;
         log(`[api] ${url.pathname}${url.search} -> ${entry.status} (${how}${PROXY_MODE === 'direct' ? '' : `, via ${entry.via}`}) in ${Date.now() - t0}ms`);
-        sendEntry(res, entry, state);
+        return { entry, state };
     } catch (err) {
         const e = toHttpError(err);
         // Upstream unavailable: answer from cache if this endpoint's rule allows it (never for &fresh=1).
@@ -1835,12 +1837,31 @@ app.get('/api/fetch', async (req, res) => {
             if (e.gateClosed || e.extra?.blocked) stale = cacheLookup(key, { extended: true });
             else if (isUpstreamTrouble(e)) stale = cacheLookup(key);
         }
-        if (!stale) return sendError(res, e);
+        if (!stale) throw e;
         cache.staleServed++;
         telemetry.cache(endpointKey, stale.fresh ? 'HIT' : 'STALE');
         logEvery(10_000, 'stale', log, `[api] serving cached copies while upstream is unavailable (${e.message})`);
-        res.set('X-Stale-Reason', e.message.slice(0, 200).replace(/[^\x20-\x7e]/g, ' '));
-        sendEntry(res, stale.entry, stale.fresh ? 'HIT' : 'STALE');
+        return { entry: stale.entry, state: stale.fresh ? 'HIT' : 'STALE', staleReason: e.message };
+    }
+}
+
+const staleReasonHeader = (reason) => reason.slice(0, 200).replace(/[^\x20-\x7e]/g, ' ');
+const wantsFresh = (req) => req.query.fresh === '1' || /no-cache/i.test(req.get('cache-control') || '');
+
+// GET /api/fetch?endpoint=/api/...   -> TARGET_API_BASE + endpoint   (&fresh=1 skips the cache)
+app.get('/api/fetch', async (req, res) => {
+    let url;
+    try {
+        url = resolveApiUrl(req.query.endpoint);
+    } catch (err) {
+        return sendError(res, err);
+    }
+    try {
+        const { entry, state, staleReason } = await cachedApi(url, { fresh: wantsFresh(req), deadline: Date.now() + REQUEST_TIMEOUT_MS });
+        if (staleReason) res.set('X-Stale-Reason', staleReasonHeader(staleReason));
+        sendEntry(res, entry, state);
+    } catch (err) {
+        sendError(res, err);
     }
 });
 
@@ -1908,6 +1929,65 @@ app.get('/api/results', (req, res) => {
     res.json({ ...page, lastUpdateAt: iso(results.lastUpdateAt) });
 });
 
+/** A time query parameter: null when absent, epoch ms from an ISO 8601 time or from epoch ms (12-14 digits), else NaN. */
+function timeParam(value) {
+    if (value === undefined || value === '') return null;
+    if (typeof value !== 'string') return NaN;
+    if (/^\d+$/.test(value)) return /^\d{12,14}$/.test(value) ? Number(value) : NaN; // epoch seconds would read as 1970
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : NaN;
+}
+
+const parsedBodies = new WeakMap(); // cache entry -> its JSON, so a list of several MB is not parsed again for every request
+function entryJson(entry) {
+    if (!parsedBodies.has(entry)) parsedBodies.set(entry, JSON.parse(entry.body.toString('utf8')));
+    return parsedBodies.get(entry);
+}
+
+// GET /api/matches?sport=<id>&league=<id>&country=<id>&from=<time>&to=<time>&limit=&offset=   -> meribets' upcoming
+// matches (matches.js), by kickoff: { updatedAt, total, offset, more, sports, matches }. One list of every sport, asked
+// for at most once a minute (CACHE_RULES), which the filters pick from. Times: ISO 8601 or epoch milliseconds.
+app.get('/api/matches', async (req, res) => {
+    if (!config.MATCHES_ENABLED) return res.status(404).json({ error: 'upcoming matches are off (MATCHES_ENABLED=off)' });
+    const [sportId, leagueId, countryId] = ['sport', 'league', 'country']
+        .map((name) => intParam(req.query[name], { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null }));
+    const limit = intParam(req.query.limit, { min: 1, max: 5000, fallback: 500 });
+    const offset = intParam(req.query.offset, { min: 0, max: 1_000_000, fallback: 0 });
+    if ([sportId, leagueId, countryId, limit, offset].some(Number.isNaN)) {
+        return res.status(400).json({ error: 'sport, league and country must be ids (football: 6046), limit 1-5000, offset 0 or more' });
+    }
+    const fromMs = timeParam(req.query.from);
+    const toMs = timeParam(req.query.to);
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs)) {
+        return res.status(400).json({ error: 'from and to must be times: ISO 8601 (2026-12-12T18:00:00Z) or epoch milliseconds' });
+    }
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    try {
+        // Sport names are a nicety: without them (upstream trouble) the matches still come, with the names the
+        // session page's own lists taught results.js.
+        const names = cachedApi(resolveApiUrl(SPORT_NAMES_PATH), { deadline }).catch((err) => {
+            logEvery(10 * 60_000, 'matches-sports', logWarn, `[matches] no sport names (${SPORT_NAMES_PATH}): ${err.message}`);
+            return null;
+        });
+        const list = await cachedApi(resolveApiUrl(MATCH_LIST_PATH), { fresh: wantsFresh(req), deadline });
+        const sportNames = new Map(results.sports);
+        const namesAnswer = await names;
+        if (namesAnswer) for (const [id, name] of sportNamesOf(entryJson(namesAnswer.entry))) sportNames.set(id, name);
+        let page;
+        try {
+            page = upcomingMatches(entryJson(list.entry), { sportNames, sportId, leagueId, countryId, fromMs, toMs, limit, offset });
+        } catch (err) {
+            throw new HttpError(502, `${err.message} - see GET /api/fetch?endpoint=${MATCH_LIST_PATH}`);
+        }
+        res.set('X-Cache', list.state);
+        if (list.staleReason) res.set('X-Stale-Reason', staleReasonHeader(list.staleReason));
+        if (PROXY_MODE !== 'direct' && list.entry.via) res.set('X-Proxy', list.entry.via);
+        res.json({ updatedAt: iso(list.entry.storedAt), ...page });
+    } catch (err) {
+        sendError(res, err);
+    }
+});
+
 // Legacy: GET /fetch?url=https://www.meribets.com/sport/digitain  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
 app.get('/fetch', async (req, res) => {
     const targetUrl = req.query.url;
@@ -1970,6 +2050,7 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[target] sessions load ${TARGET_HOME_URL}; /api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
     log("  GET /api/ws/messages?since=0   (what the session page's WebSockets receive)");
+    if (config.MATCHES_ENABLED) log('  GET /api/matches?sport=6046   (upcoming matches)');
     if (config.RESULTS_ENABLED) log('  GET /api/results?since=0   (finished matches)');
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);

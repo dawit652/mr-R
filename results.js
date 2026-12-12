@@ -16,8 +16,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { EVENT_FINISHED, listEvent, sportNamesOf } from './matches.js';
 
-export const EVENT_FINISHED = 3;
+export { EVENT_FINISHED };
 const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
 const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -49,19 +50,6 @@ export function periodScores(detail) {
     return periods;
 }
 
-/** What a match list says about one event, or null when it is not a match (an outright, or no id). */
-function eventInfo(e) {
-    if (!e || typeof e !== 'object' || e.AJ === true) return null;
-    const id = int(e.AA);
-    if (id === null) return null;
-    return {
-        sportId: int(e.AB), leagueId: int(e.AC), countryId: int(e.AD),
-        home: text(e.AQ), away: text(e.AR), league: text(e.AT),
-        kickoffMs: Number.isFinite(Number(e.AI)) && Number(e.AI) > 0 ? Number(e.AI) : null,
-        id,
-    };
-}
-
 export class ResultsBook {
     /**
      * keepMs: how long a result (and an event that never finished) is kept, from its kickoff or, without one, from when
@@ -73,7 +61,7 @@ export class ResultsBook {
         this.maxEvents = maxEvents;
         this.now = now;
         this.logger = logger;
-        this.events = new Map();   // event id -> eventInfo (+ seenAt)
+        this.events = new Map();   // event id -> listEvent (+ seenAt)
         this.sports = new Map();   // sport id -> name
         this.results = new Map();  // event id -> result
         this.seq = 0;              // number of the newest change to a result
@@ -93,19 +81,19 @@ export class ResultsBook {
         const source = resultsSourceOf(pathname);
         if (!source || body?.Status !== 1 || !body.Data || typeof body.Data !== 'object') return false;
         if (source === 'sports') {
-            for (const [id, name] of Object.entries(body.Data)) if (int(id) !== null && text(name)) this.sports.set(int(id), text(name));
+            for (const [id, name] of sportNamesOf(body)) this.sports.set(id, name);
             return true;
         }
         this.learnEvents(Array.isArray(body.Data) ? body.Data : Object.values(body.Data));
         return true;
     }
 
-    /** Events of a match list: who plays, where and when. Results already kept get the names they were missing. */
+    /** Events of a match list (matches.js reads them): who plays, where and when. Results already kept get the names they were missing. */
     learnEvents(list) {
         const at = this.now();
         this.lastListAt = at;
         for (const raw of list) {
-            const info = eventInfo(raw);
+            const info = listEvent(raw);
             if (!info) continue;
             const known = this.events.get(info.id);
             this.events.delete(info.id); // re-inserted: the map stays in the order events were last seen

@@ -227,6 +227,8 @@ export function loadConfig(env = process.env) {
         RESULTS_ENABLED: flag('RESULTS_ENABLED', MERIBETS),
         RESULTS_KEEP_MS: number('RESULTS_KEEP_HOURS', 48, { min: 1, max: 24 * 30 }) * 3_600_000,
         RESULTS_FILE: raw('RESULTS_FILE') ? file('RESULTS_FILE') : path.join(STATE_DIR, 'results.json'),
+        // Upcoming matches from meribets' pre-match list (matches.js, GET /api/matches): its API, so on by default only for it
+        MATCHES_ENABLED: flag('MATCHES_ENABLED', MERIBETS),
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),
