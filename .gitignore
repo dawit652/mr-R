@@ -12,6 +12,9 @@ cookies*.json
 logs/
 *.log
 
+# Captures of the live site (scripts/capture-odds.js): passed on through their own branch, not committed here
+captures/
+
 # Python
 __pycache__/
 *.pyc

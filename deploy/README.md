@@ -187,9 +187,11 @@ curl -s "127.0.0.1:8080/api/matches?from=2026-12-13T00:00:00Z&to=2026-12-14T00:0
   ("World Cup 2027") are left out, and so are matches the list already shows as started. The same list
   also gives `/api/results` the names of these matches for when they end.
 - **No odds yet.** meribets asks for prices by POST with encrypted bodies (`/pc/AD028` main prices,
-  `/pc/AD029` all of a match's markets), which the proxy cannot make. Adding them means working out that
-  request format on the live site, from a machine meribets serves: it refuses some regions ("due to
-  regional legal restrictions").
+  `/pc/AD029` all of a match's markets), which the proxy cannot make. Working that request out needs the
+  live site, from a machine meribets serves (it refuses some regions, "due to regional legal
+  restrictions"): `node scripts/capture-odds.js` there records what it takes into `captures/` in about
+  two minutes - the calls with their bodies, the key, the site's code around them, the socket's price
+  messages - without cookies or tokens (the top of the script says what and how to pass it on).
 - `MATCHES_ENABLED=off` turns it off (`404`); on by default only for meribets.
 
 ### Finished matches: GET /api/results
