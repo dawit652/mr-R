@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
-import { decodeFrame, MAX_MESSAGE_BYTES, socketLabel, SocketLog } from '../websocket.js';
+import { decodeFrame, MAX_MESSAGE_BYTES, signalrRecords, socketLabel, SocketLog } from '../websocket.js';
 
 const binary = (...parts) => ({ opcode: 2, payloadData: Buffer.concat(parts.map((p) => Buffer.from(p))).toString('base64') });
 const json = { events: { a: { id: 'a', odds: [1.5, 3.2] } } };
@@ -128,6 +128,23 @@ test('listeners get every JSON message with its socket - never text or binary on
     stop();
     log.received('s1', { opcode: 1, payloadData: '{"n":2}' });
     assert.equal(seen.length, 1);
+});
+
+test('a SignalR frame reaches listeners record by record; it is still logged as the text the site sent', () => {
+    const log = new SocketLog({ maxBytes: 1024 * 1024 });
+    const seen = [];
+    log.listen((value) => seen.push(value));
+    log.opened('s1', 'wss://api.meribets.com/ws?bid=97&id=x');
+    const frame = '{"type":3,"invocationId":"0","result":null}\x1e{"type":1,"target":"ReceiveEventUpdates","arguments":[[],false]}\x1e';
+    log.received('s1', { opcode: 1, payloadData: frame });
+    log.received('s1', { opcode: 1, payloadData: '{}\x1e' }); // the handshake answer: one empty record
+    log.received('s1', { opcode: 1, payloadData: 'no\x1e{"type":6}\x1e' }); // a broken record does not lose the rest
+    assert.deepEqual(seen, [
+        { type: 3, invocationId: '0', result: null }, { type: 1, target: 'ReceiveEventUpdates', arguments: [[], false] }, {}, { type: 6 },
+    ]);
+    assert.equal(JSON.parse(log.read().json)[1].text, frame);
+    assert.deepEqual(signalrRecords('{"a":1}'), [], 'text without the separator is not SignalR');
+    assert.deepEqual(signalrRecords(null), []);
 });
 
 test('the full address is kept for addressOf, but never served: entries and the summary show it without its query', () => {
