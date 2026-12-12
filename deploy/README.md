@@ -137,11 +137,13 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
 - **GET, through `/api/fetch`:** the pre-match matches in two lists - `/pc/AD009/6046` football,
   `/pc/AD009/0` every other sport (the site's pages ask for both) - and the names: `/pc/AD017/1`
   sports, `/pc/AD018/1` countries (empty for now), `/pc/AD019/1` leagues, `/pc/AD020/1` teams,
-  `/pc/AD021/1` markets, `/lc/AD022/1` outcomes (`1` is English); `/pc/AD023` the country list and
-  `/pc/AD024` every league the site knows (without sport or country).
+  `/pc/AD021/1` markets, `/lc/AD022/1` outcomes (`1` is English); `/pc/AD023` the country list,
+  `/pc/AD024` every league the site knows (without sport or country) and `/pc/AD016` the sports - the last
+  three with the sequences the site's pages sort by.
 - **POST - `/api/fetch` can't make them, `GET /api/odds` does (below):** `/lc/AD009` the live matches,
   `/pc/AD028` and `/lc/AD028` the main prices of the matches asked for, `/pc/AD029` all of an upcoming
-  match's markets (a live one's: `GET /lc/AD029/<id>`). Their bodies are form data encrypted with
+  match's markets (a live one's: `GET /lc/AD029/<id>`); `/pc/AD032` the operator's popular leagues (none on
+  12 Dec 2026), which `GET /api/top` asks for. Their bodies are form data encrypted with
   AES-128-CBC under the key and IV `/dc/font/circlesvg` hands out; their answers are JSON - or encrypted
   the same way when the header `X-Type: Encrypted` says so.
 - **The socket** `wss://api.meribets.com/ws` (SignalR, after `POST /ws/negotiate`):
@@ -150,14 +152,16 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
   `ReceiveEventMarketCount`. `GET /api/ws/messages` serves its frames as `text`: JSON records, each
   ending in the character 0x1E.
 - Field names are two-letter codes. Matches: `AA` id, `AB` sport, `AC` league, `AD` country, `AE` state
-  (1 pre-match, 2 live, 3 finished), `AF`/`AG` home/away team ids, `AI` kickoff (ms), `AQ`/`AR` home/away,
-  `AT` league name - the full table is at the top of `matches.js`. Prices: `AA` match,
+  (1 pre-match, 2 live, 3 finished), `AF`/`AG` home/away team ids, `AH` how many odds it offers, `AI` kickoff
+  (ms), `AL` bets placed, `AQ`/`AR` home/away, `AT` league name - the full table is at the top of `matches.js`. Prices: `AA` match,
   `AQ` market, `AP` line, `AT` selection name with placeholders (`Over ({h})`, `{t1}`), `AE` line value,
   `AS` handicap, `AG` price, `AC`/`AD` market/selection open - the rest is in `odds.js`.
 - **No results anywhere** - no page, no API call: `GET /api/results` (below) collects them.
 - **Upcoming matches and leagues:** `GET /api/matches` and `GET /api/leagues` (below) serve both
   pre-match lists with country, league and team names.
   **Odds:** `GET /api/odds` (below) makes the encrypted price calls as the site's pages make them.
+  **The best leagues:** `GET /api/top` (below) serves the upcoming matches of the best leagues, up to 1600,
+  with their main odds kept fresh in the background.
 
 Once it runs, watch `GET /health` for a while: sessions rebuilt every few minutes with
 `session.websocket.stale` mean the site's sockets stay quiet longer than `WS_STALE_SEC` (120) - raise
@@ -279,6 +283,121 @@ gave for a match on 12 Dec 2026:
   (`outcomeID`), so the proxy would first need each sport's live main markets (`/lc/AD003`). Every market
   of a live match is there meanwhile: `/api/odds/<id>`.
 - `ODDS_ENABLED=off` turns it off (`404`, and `odds=1` on `/api/matches` too); on by default only for meribets.
+
+### The best leagues: GET /api/top
+
+The upcoming matches of the site's best leagues, up to `TOP_MATCHES` (1600), with their main odds kept fresh
+in the background. It is served from memory: however often it is read, and by however many readers, reading
+makes no call to the site. Which leagues are best is read from the site itself. The proxy ranks them again
+every `TOP_REFRESH_MINUTES` (2), from the same cached lists and names as `/api/matches`.
+
+```bash
+curl -s --compressed "127.0.0.1:8080/api/top"                        # the whole feed, best league first, with main odds
+curl -s --compressed "127.0.0.1:8080/api/top?since=1797112019273"    # only what changed since the answer whose "next" that was
+curl -s "127.0.0.1:8080/api/top?sport=6046&order=kickoff&odds=0"     # its football matches by kickoff, without odds
+curl -s "127.0.0.1:8080/api/top/leagues"                             # the leagues in it, with how each was ranked
+```
+
+```json
+{ "updatedAt": "2026-12-12T18:30:08.000Z", "stale": false, "next": 1797112019273, "reset": false,
+  "total": 1600, "offset": 0, "more": false, "removed": [],
+  "matches": [ { "id": 31447631, "sportId": 6046, "sport": "Football", "leagueId": 564, "league": "EFL Cup",
+                 "countryId": 97257, "country": "England", "homeId": 3101, "home": "Manchester City",
+                 "awayId": 3102, "away": "Bradford City", "kickoff": "2026-12-12T19:00:00.000Z",
+                 "oddsAt": "2026-12-12T18:28:41.000Z",
+                 "markets": [ { "id": 9715500, "name": "Total Goals", "lines": [ { "line": 2.5, "main": true, "selections": [
+                     { "id": "17611148820", "typeId": "9715448", "name": "Over (2.5)", "price": 1.8, "open": true },
+                     { "id": "17611148821", "typeId": "9715449", "name": "Under (2.5)", "price": 1.9, "open": true } ] } ] } ] } ] }
+```
+
+**How the leagues are ranked** (`top.js`). The signals are the site's own, read from its answers and scripts
+of 12 Dec 2026:
+
+1. `TOP_LEAGUES` come first, in the order you list them, whatever their sport.
+2. Next come the site's popular leagues (`POST /pc/AD032`), in its order. It listed none on 12 Dec 2026.
+3. Then every other league, by a score of 0-100:
+   - **45 × depth:** the median number of odds the site offers on the league's matches (the lists' `AH`), on a
+     log scale; 400 or more counts in full. On 12 Dec 2026: UEFA Champions League 433 a match, Primera
+     Nacional 335, Copa del Rey 98, Club Friendlies 12, Welsh Cup 2.
+   - **20 × bets:** the bets placed on its matches (`AL`), on a log scale; 100 or more counts in full. Most
+     matches had 0 that day; the Champions League had 4 a match.
+   - **15 × sport, 10 × country, 10 × league:** the operator's own order, the sequences its pages sort by
+     (`/pc/AD016`, `/pc/AD023`, `/pc/AD024`). Sequence 1 counts almost 1, 500 counts 0.5, and none (1000)
+     counts 0.
+   - **+ 2** for a league already in the feed, so that the leagues at its edge do not come and go with each
+     refresh.
+4. Last come simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga 2x3", e-soccer) and
+   the site's copies of real leagues for special markets ("Premier League - Cards and Corners").
+
+`TOP_EXCLUDE_LEAGUES` are never taken. With `TOP_SPORTS` set, only those sports are (a league in
+`TOP_LEAGUES` still is). Leagues are taken whole, best first, while their matches fit in `TOP_MATCHES`. The
+earliest matches of the first league that does not fit fill the rest (`complete: false` in
+`/api/top/leagues`). Only matches kicking off within `TOP_DAYS` (14) count, and a match leaves the feed when
+it kicks off.
+
+**Odds:** each match's main markets, main line only (the ones `/api/odds` gives, above). The proxy asks for
+them with the site's own price call (`POST /pc/AD028`, ten matches a call) and asks again as they age. Within
+an hour of kickoff they are renewed every 2 minutes, within 6 hours every 5, within a day every 15, within
+three days every 30, and after that hourly. `TOP_ODDS_AGE_SCALE` multiplies these times.
+
+- The odds keeper makes at most `TOP_ODDS_CALLS_PER_MIN` (10) calls a minute, each for the ten matches most
+  overdue. It makes none while no match is overdue.
+- It gives way to the calls of the proxy's readers. It waits while the 403/429 gate is closed or the circuit
+  is open, and after failed calls it waits longer (doubling, up to 10 minutes).
+- With 1600 matches, the first round takes 160 calls: 16 minutes at 10 a minute. Until a match's turn comes,
+  its `markets` is `null`. In a simulation with 1600 matches over 14 days (most in the first three), the
+  keeper then used about 7 calls a minute, and about 25 of the 1600 were overdue at any moment.
+
+**Reading it:**
+
+- `/api/top` answers `{ updatedAt, stale, next, reset, total, offset, more, removed, matches }`.
+  - Each match is as in `/api/matches`, plus `oddsAt` and `markets`. `oddsAt` is when the site last gave its
+    prices, changed or not. `markets` is `null` until they are first asked for, and `[]` when the site has
+    none. `odds=0` leaves both out.
+  - Matches come in league rank order, each league's by kickoff; `order=kickoff` sorts them all by kickoff.
+    `sport=`, `league=` and `country=` take ids. `limit=` (1-10000) and `offset=` page through them.
+- **Only what changed:** pass the answer's `next` back as `since=`.
+  - The answer then holds, in the order they changed, the matches that came in, changed (names, kickoff) or
+    had their prices asked again, as they are now. `removed` lists the ids of the matches that left (kicked
+    off, or not chosen any more). Apply `removed` first, then `matches`.
+  - `next` is a change number, not a time: pass it back as it is. With `limit=`, `more: true` means there is
+    more: carry on from that answer's `next`.
+  - `reset: true` means start over: the answer then holds the whole feed. That happens after every restart
+    of the proxy (each run numbers its changes anew), and to a reader more than 10000 removals behind.
+- Answers come from memory, with an `ETag`: a repeated read with `If-None-Match` gets `304` while nothing
+  changed. Readers that accept gzip get it (`Accept-Encoding: gzip`, `curl --compressed`). A full read of
+  1600 matches with ten markets each is about 5 MB of JSON, a few hundred KB gzipped. Read it whole once,
+  then with `since`.
+- `updatedAt` is when the feed last changed. `stale: true` until the first ranking after a start, and when
+  none has succeeded for 15 minutes (or 5 × `TOP_REFRESH_MINUTES`, if longer). In the second case `/health`
+  says `degraded`.
+- `/api/top/leagues` answers `{ updatedAt, listsAt, stale, maxMatches, matches, weights, total, leagues }`,
+  the leagues in the feed, best first. Each league has these fields:
+
+  | Field | Meaning |
+  |---|---|
+  | `rank`, `id`, `name`, `sport...`, `country...` | Its place and names |
+  | `tier`, `reason` | `pinned`, `popular`, `ranked` or `demoted`, and why |
+  | `score`, `parts`, `sequences` | The score, its 0-1 parts, and the site's sequences behind them |
+  | `depth`, `bets` | The median odd count of its matches, and the bets placed on them |
+  | `matches`, `selected`, `complete`, `nextKickoff` | Its upcoming matches, how many are in the feed, whether all are, the next kickoff |
+
+  `all=1` adds the leagues that did not fit (`selected: 0`) and the ones the settings leave out
+  (`rank: null`, with `excludedBy`).
+- The feed is saved to `TOP_FILE` (`.proxy-state/top.json`) every 5 minutes while it changes, and at a
+  graceful stop. After a restart the proxy serves it at once, less the matches that kicked off meanwhile,
+  with `stale: true` until its first ranking.
+- `GET /health` shows it under `top`:
+  - `matches`, `leagues`, and how fresh the prices are: `odds.priced`, `withMarkets`, `overdue`, `oldestSec`.
+  - The file, and the settings.
+  - `refresher`: its runs, its last error, and the upcoming matches and leagues it saw.
+  - `oddsKeeper`: its calls and failures, and `waitingFor` (what it is waiting for now).
+- **What it costs the site:** the lists and names it shares with `/api/matches` (at most a call per list a
+  minute, the names hourly); `/pc/AD016` and `/pc/AD032` hourly; and the price calls, at most
+  `TOP_ODDS_CALLS_PER_MIN` a minute. Price answers are not cached: the feed keeps what it needs of them.
+- **Memory:** about 15 MB for 1600 matches with their odds.
+- `TOP_ENABLED=off` turns it off (`404`); it is on by default only for meribets. With `ODDS_ENABLED=off` or
+  `TOP_ODDS_CALLS_PER_MIN=0` it serves the matches without odds (`odds=1` answers `404`).
 
 ### Finished matches: GET /api/results
 
@@ -562,9 +681,11 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 | `GET /api/matches?sport=<id>&from=<time>&to=<time>&odds=1` | Every upcoming match by kickoff, with sport, country, league and team names, and with `odds=1` their main odds ("Upcoming matches" above) |
 | `GET /api/leagues?sport=<id>&country=<id>&all=1` | The leagues with upcoming matches and their counts; `all=1` every league the site knows ("Leagues" above) |
 | `GET /api/odds?ids=<id>,<id>` / `GET /api/odds/<id>` | The main odds of up to 50 matches / every market of one ("Odds" above) |
+| `GET /api/top?since=<next>&sport=<id>&odds=0` | The upcoming matches of the best leagues, up to `TOP_MATCHES` (1600), with their main odds, from memory; `since=` for only what changed ("The best leagues" above) |
+| `GET /api/top/leagues?all=1` | How the top feed ranked the leagues: tier, score and its parts, matches in the feed |
 | `GET /api/results?since=<next>&sport=<id>` | Finished matches with their final scores, as the session pages saw them end ("Finished matches" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
-| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, or no sports-feed snapshot for `FEED_STALE_MIN` - see `feed`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
+| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, no sports-feed snapshot for `FEED_STALE_MIN` - see `feed` - or no top-feed ranking for 15 minutes - see `top`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
 | `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |
 | `GET /session/status` | Cloudflare clearance present / expiry, last verified, session age, backoff state |
 | `GET /health/proxies` | Every proxy: status, failures, bench time left, its session |
@@ -705,8 +826,8 @@ down. pissbett1 had refused nothing by then; these defaults keep a spell from tu
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
 node test.js --mock     # everything against a fake meribets.com on 127.0.0.1:9911, no live network calls
-                        # (~5 min; also ports 18300-18331 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
-node test.js --mock --only feed   # one mock scenario: feed, websocket, upcoming, leagues, refresher, odds, backoff...
+                        # (~6 min; also ports 18300-18332 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+node test.js --mock --only topfeed   # only the mock scenarios whose name contains "topfeed" (or feed, websocket, upcoming, leagues, odds, backoff...)
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
 node test.js --quick    # live, without the pacing checks

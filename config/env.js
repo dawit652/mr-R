@@ -77,6 +77,16 @@ export function loadConfig(env = process.env) {
         return url;
     };
     const file = (name, fallback) => path.resolve(ROOT, raw(name) ?? fallback);
+    /** Ids separated by commas, each once, in the order given; none for nothing, off or none. */
+    const ids = (name, what) => {
+        const value = raw(name);
+        if (value === undefined || /^(off|none)$/i.test(value)) return [];
+        const items = value.split(',').map((s) => s.trim()).filter(Boolean);
+        if (!items.length || items.some((s) => !/^\d{1,15}$/.test(s) || Number(s) === 0)) {
+            throw new ConfigError(`${name}=${value} is invalid: expected ${what} separated by commas, e.g. 566,545 (GET /api/top/leagues lists them)`);
+        }
+        return [...new Set(items.map(Number))];
+    };
 
     const HOST = raw('HOST') ?? '127.0.0.1';
     const PROXY_TOKEN = raw('PROXY_TOKEN') ?? '';
@@ -88,6 +98,10 @@ export function loadConfig(env = process.env) {
         warnings.push('UPSTREAM_RPS / UPSTREAM_BURST are no longer used - upstream pacing is REQUEST_MIN_INTERVAL_MS + REQUEST_JITTER_MS');
     }
     const STATE_DIR = file('STATE_DIR', '.proxy-state');
+    const TOP_LEAGUES = ids('TOP_LEAGUES', 'league ids');
+    const TOP_EXCLUDE_LEAGUES = ids('TOP_EXCLUDE_LEAGUES', 'league ids');
+    const both = TOP_LEAGUES.filter((id) => TOP_EXCLUDE_LEAGUES.includes(id));
+    if (both.length) throw new ConfigError(`league ${both.join(', ')} is in both TOP_LEAGUES and TOP_EXCLUDE_LEAGUES - keep it in one of them`);
 
     // Target (deploy/README.md, "Changing target"): the site, the page every session loads, and the base that
     // /api/fetch endpoints are appended to. The settings they replaced must not linger in proxy.env.
@@ -235,6 +249,23 @@ export function loadConfig(env = process.env) {
         MATCHES_ENABLED: flag('MATCHES_ENABLED', MERIBETS),
         // Odds from meribets' price calls (odds.js, GET /api/odds and /api/matches?odds=1): likewise only for it by default
         ODDS_ENABLED: flag('ODDS_ENABLED', MERIBETS),
+        // The top feed (top.js, GET /api/top): the upcoming matches of the site's best leagues, up to TOP_MATCHES, with
+        // their main odds kept fresh in the background (while ODDS_ENABLED is on too) - meribets' API, so on by default
+        // only for it
+        TOP_ENABLED: flag('TOP_ENABLED', MERIBETS),
+        TOP_MATCHES: number('TOP_MATCHES', 1600, { min: 1, max: 5000, integer: true }),
+        TOP_DAYS_MS: number('TOP_DAYS', 14, { min: 0, above: true, max: 60 }) * 86_400_000, // matches kicking off within this
+        TOP_LEAGUES,         // league ids that come first, in this order (whatever their sport)
+        TOP_EXCLUDE_LEAGUES, // league ids never in the feed
+        TOP_SPORTS: ids('TOP_SPORTS', 'sport ids'), // only these sports (none: every sport)
+        // How often (jittered) the leagues are ranked and the matches chosen again, from the site's lists (each read at most
+        // once a minute, through the cache)
+        TOP_REFRESH_MS: number('TOP_REFRESH_MINUTES', 2, { min: 0, above: true, max: 60 }) * 60_000,
+        // Price calls for the feed's matches, ten matches a call, at most this many a minute (0 = the feed without odds)
+        TOP_ODDS_CALLS_PER_MIN: number('TOP_ODDS_CALLS_PER_MIN', 10, { min: 0, max: 60 }),
+        // How old prices may get (2 minutes within an hour of kickoff ... 60 beyond three days), times this
+        TOP_ODDS_AGE_SCALE: number('TOP_ODDS_AGE_SCALE', 1, { min: 0, above: true, max: 100 }),
+        TOP_FILE: raw('TOP_FILE') ? file('TOP_FILE') : path.join(STATE_DIR, 'top.json'),
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    MATCH_LIST_PATHS, countriesOf, leagueCatalogue, leaguesOf, listEvent, listEvents, mergeLists, namedEvent, namesOf, sportNamesOf, upcomingMatches,
+    MATCH_LIST_PATHS, NO_SEQUENCE, countriesOf, leagueCatalogue, leaguesOf, listEvent, listEvents, matchView, mergeLists, namedEvent, namesOf,
+    sequencesOf, sportNamesOf, upcomingEvents, upcomingMatches,
 } from '../matches.js';
 
 // Shapes as meribets sent them on 12 Dec 2026 (pc/AD009/6046, lc/AD009, pc/AD017/1 - AD020, pc/AD023, pc/AD024): a
@@ -15,7 +16,7 @@ const list = {
     Status: 1,
     Data: {
         23387260: { AA: 23387260, AB: 6046, AC: 22109, AE: 1, AI: KICKOFF + 24 * H, AJ: true, AQ: 'World Cup 2027', AT: 'World Cup. Outright' },
-        31447631: prematch(31447631, 6046, 564, 97257, 3, 'Manchester City', 'Bradford City', { AT: 'EFL Cup', AF: 101, AG: 102 }),
+        31447631: prematch(31447631, 6046, 564, 97257, 3, 'Manchester City', 'Bradford City', { AT: 'EFL Cup', AF: 101, AG: 102, AH: 433, AL: 4 }),
         31447632: prematch(31447632, 6046, 564, 97257, 1, 'Arsenal', 'Chelsea'),
         31447633: prematch(31447633, 154830, 1421, 9722, 2, 'VBK Klagenfurt', 'TSV Hartberg'),
         31447634: prematch(31447634, 6046, 1913, 97117, 1, 'Foggia', 'Team Altamura'),
@@ -28,12 +29,13 @@ const sportNames = new Map([[6046, 'Football'], [154830, 'Volleyball']]);
 test('an event of a match list is read into plain fields; outrights and events without an id are not matches', () => {
     assert.deepEqual(listEvent(list.Data[31447631]), {
         id: 31447631, sportId: 6046, leagueId: 564, countryId: 97257, state: 1, homeId: 101, awayId: 102,
-        home: 'Manchester City', away: 'Bradford City', league: 'EFL Cup', kickoffMs: KICKOFF + 3 * H,
+        home: 'Manchester City', away: 'Bradford City', league: 'EFL Cup', kickoffMs: KICKOFF + 3 * H, markets: 433, bets: 4,
     });
     assert.equal(listEvent(list.Data[23387260]), null, 'outright');
     for (const notOne of [null, 'x', {}, { AA: 'abc' }]) assert.equal(listEvent(notOne), null);
     assert.deepEqual(listEvent({ AA: '7', AQ: ' Home ', AI: 0 }), {
         id: 7, sportId: null, leagueId: null, countryId: null, state: null, homeId: null, awayId: null, home: 'Home', away: null, league: null, kickoffMs: null,
+        markets: null, bets: null,
     });
 });
 
@@ -145,13 +147,36 @@ test("countries: AD018's display name wins, else AD023's name", () => {
     assert.equal(countriesOf(null, undefined).size, 0);
 });
 
-test('the league catalogue: each league once, its first entry with a name', () => {
+test("the league catalogue: each league once, its later entry counting as on the site's pages", () => {
     const catalogue = leagueCatalogue(ad024);
     assert.deepEqual([...catalogue.keys()], [564, 1913, 545, 999]);
-    assert.deepEqual(catalogue.get(564), { id: 564, name: 'EFL Cup', sequence: 1 });
-    assert.equal(catalogue.get(999).name, 'Late Name', 'an entry without a name does not count');
+    assert.deepEqual(catalogue.get(564), { id: 564, name: 'EFL Cup (again)', sequence: 9 });
+    assert.deepEqual(catalogue.get(999), { id: 999, name: 'Late Name', sequence: 5 }, 'an entry without a name does not count');
+    const later = leagueCatalogue({ Status: 1, Data: [{ AA: 7, AB: 'Named', AC: 2 }, { AA: 7, AB: ' ', AC: 3 }, { AA: 8, AB: 'Zero', AC: 0 }, { AA: 9, AB: 'None' }] });
+    assert.deepEqual(later.get(7), { id: 7, name: 'Named', sequence: 3 }, 'a later entry without a name keeps the name, not the sequence');
+    assert.equal(later.get(8).sequence, NO_SEQUENCE, 'a sequence of 0 is none, as the page reads it');
+    assert.equal(later.get(9).sequence, NO_SEQUENCE);
     assert.equal(leagueCatalogue({ Status: 1, Data: { 7: { AA: 7, AB: 'Keyed' } } }).get(7).name, 'Keyed');
     assert.equal(leagueCatalogue({ Status: 0 }).size, 0);
+});
+
+test("the operator's order of sports and countries: id -> sequence, a missing one none (1000)", () => {
+    const sports = sequencesOf({ Status: 1, Data: { 11: { AA: 11, AB: 'Boxing', AC: 90 }, 10: { AA: 10, AB: 'Cycling', AC: 1000 }, 6046: { AA: 6046, AB: 'Football' } } });
+    assert.deepEqual([...sports].sort((a, b) => a[0] - b[0]), [[10, 1000], [11, 90], [6046, NO_SEQUENCE]]);
+    assert.deepEqual([...sequencesOf(ad023)].sort((a, b) => a[0] - b[0]), [[971, 1], [9722, 3], [97117, 4], [97257, 2]]);
+    assert.equal(sequencesOf({ Status: 1, Data: [{ AA: 5, AC: 0 }] }).get(5), 0, 'the page sorts a 0 first: kept');
+    for (const notOne of [null, { Status: 0 }, { Status: 1, Data: 'x' }]) assert.equal(sequencesOf(notOne).size, 0);
+});
+
+test('a match as the API serves it, and the upcoming events of a list', () => {
+    const e = listEvent(list.Data[31447631]);
+    assert.deepEqual(matchView(e, names()), {
+        id: 31447631, sportId: 6046, sport: 'Football', leagueId: 564, league: 'Carabao Cup', countryId: 97257, country: 'England',
+        homeId: 101, home: 'Man City', awayId: 102, away: 'Bradford', kickoff: '2026-12-12T19:00:00.000Z',
+    });
+    const upcoming = upcomingEvents(list);
+    assert.ok(upcoming.every((u) => u.state === 1 || u.state === null) && !upcoming.some((u) => u.id === 23387260), 'no outright, nothing started');
+    assert.equal(upcoming.find((u) => u.id === 31447631).markets, 433);
 });
 
 test('an event is named as the site names it: display names first, its own names else', () => {

@@ -29,6 +29,14 @@ test('defaults match the documented values', () => {
     assert.equal(c.RESULTS_REFRESH_MS, 5 * 60_000);
     assert.equal(c.MATCHES_ENABLED, true);
     assert.equal(c.ODDS_ENABLED, true);
+    assert.equal(c.TOP_ENABLED, true);
+    assert.equal(c.TOP_MATCHES, 1600);
+    assert.equal(c.TOP_DAYS_MS, 14 * 86_400_000);
+    assert.deepEqual([c.TOP_LEAGUES, c.TOP_EXCLUDE_LEAGUES, c.TOP_SPORTS], [[], [], []]);
+    assert.equal(c.TOP_REFRESH_MS, 2 * 60_000);
+    assert.equal(c.TOP_ODDS_CALLS_PER_MIN, 10);
+    assert.equal(c.TOP_ODDS_AGE_SCALE, 1);
+    assert.equal(c.TOP_FILE, path.join(ROOT, '.proxy-state', 'top.json'));
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
     assert.equal(c.WS_BUFFER_BYTES, 20 * 1024 * 1024);
     assert.equal(c.WS_STALE_MS, 120_000);
@@ -99,6 +107,25 @@ test("meribets' pages, API host, results, matches and odds are the defaults only
     assert.equal(loadConfig({ RESULTS_REFRESH_MINUTES: '0.5' }).RESULTS_REFRESH_MS, 30_000);
     assert.equal(loadConfig({ RESULTS_REFRESH_MINUTES: '0' }).RESULTS_REFRESH_MS, 0, '0: never');
     assert.throws(() => loadConfig({ RESULTS_REFRESH_MINUTES: '-1' }), /RESULTS_REFRESH_MINUTES=-1 is invalid/);
+});
+
+test('the top feed: on for meribets only; league and sport ids in order, each once; a league never both pinned and excluded', () => {
+    assert.equal(loadConfig({ TARGET_ORIGIN: 'https://pissbett1.com' }).TOP_ENABLED, false);
+    const set = loadConfig({
+        TOP_MATCHES: '200', TOP_DAYS: '3', TOP_LEAGUES: '566, 545,566', TOP_EXCLUDE_LEAGUES: '13301', TOP_SPORTS: '6046,48242', TOP_REFRESH_MINUTES: '0.5',
+        TOP_ODDS_CALLS_PER_MIN: '0', TOP_ODDS_AGE_SCALE: '0.5', TOP_FILE: 'x/t.json', TOP_ENABLED: 'off',
+    });
+    assert.deepEqual([set.TOP_ENABLED, set.TOP_MATCHES, set.TOP_DAYS_MS, set.TOP_REFRESH_MS, set.TOP_ODDS_CALLS_PER_MIN, set.TOP_ODDS_AGE_SCALE],
+        [false, 200, 3 * 86_400_000, 30_000, 0, 0.5]);
+    assert.deepEqual([set.TOP_LEAGUES, set.TOP_EXCLUDE_LEAGUES, set.TOP_SPORTS], [[566, 545], [13301], [6046, 48242]]);
+    assert.equal(set.TOP_FILE, path.join(ROOT, 'x', 't.json'));
+    assert.deepEqual(loadConfig({ TOP_SPORTS: 'off', TOP_LEAGUES: 'none' }).TOP_SPORTS, []);
+    for (const env of [{ TOP_MATCHES: '0' }, { TOP_MATCHES: '5001' }, { TOP_MATCHES: '1.5' }, { TOP_DAYS: '0' }, { TOP_LEAGUES: '1,x' }, { TOP_LEAGUES: ',' },
+        { TOP_SPORTS: '0' }, { TOP_REFRESH_MINUTES: '0' }, { TOP_ODDS_CALLS_PER_MIN: '61' }, { TOP_ODDS_AGE_SCALE: '0' }]) {
+        const name = Object.keys(env)[0];
+        assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
+    }
+    assert.throws(() => loadConfig({ TOP_LEAGUES: '5,6', TOP_EXCLUDE_LEAGUES: '6' }), /league 6 is in both TOP_LEAGUES and TOP_EXCLUDE_LEAGUES/);
 });
 
 test('target settings that would point somewhere unintended are rejected', () => {

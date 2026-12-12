@@ -38,7 +38,10 @@ const fixture = (i, status) => ({
 // matches), all kicking off 1-30 hours from the call (in reverse order) - and the name lists: /pc/AD017/1 sport names,
 // /pc/AD018/1 country display names (empty, as the site's are today), /pc/AD019/1 league display names (only EFL Cup),
 // /pc/AD020/1 team display names (MERIBETS_TEAM_NAMES: the first two matches' teams), /pc/AD023 the country list
-// (England, Austria) and /pc/AD024 the league catalogue (one league twice, and La Liga, which has no match).
+// (England, Austria) and /pc/AD024 the league catalogue (one league twice, and La Liga, which has no match). What the
+// top feed (top.js) ranks leagues by: each match's odd count (AH) and bet count (AL) by league (MERIBETS_LEAGUE_COUNTS),
+// the operator's order of sports (/pc/AD016: football 1, volleyball none) and countries (/pc/AD023: England 2, Austria
+// none), and its popular leagues (POST /pc/AD032: none, as on the site, until setMeribetsPopular).
 export const MERIBETS_API_PATH = '/api/meribets';
 export const MERIBETS_FOOTBALL = 6046;
 export const MERIBETS_FOOTBALL_MATCHES = 20;
@@ -49,6 +52,12 @@ export const MERIBETS_TEAM = 500_000;
 export const MERIBETS_TEAM_NAMES = { 500000: 'Arsenal', 500001: 'Chelsea', 500002: 'Liverpool', 500003: 'Everton' };
 export const MERIBETS_COUNTRIES = { 97257: 'England', 9722: 'Austria' };
 export const MERIBETS_LEAGUE_NAMES = { 564: 'EFL Cup' };
+/** Each match's odd count (AH) and bet count (AL), by league. */
+export const MERIBETS_LEAGUE_COUNTS = { 564: { AH: 120, AL: 1 }, 565: { AH: 300, AL: 0 }, 566: { AH: 8, AL: 0 }, 1421: { AH: 40, AL: 0 } };
+export const MERIBETS_SPORT_SEQUENCES = { [MERIBETS_FOOTBALL]: 1, [MERIBETS_VOLLEYBALL]: 1000 };
+export const MERIBETS_COUNTRY_SEQUENCES = { 97257: 2, 9722: 1000 };
+/** The form the site's pages POST to /pc/AD032 for its popular leagues. */
+export const MERIBETS_POPULAR_FORM = 'Language_ID=1&Updated_Date=';
 export const MERIBETS_CATALOGUE = [
     { AA: 564, AB: 'Carabao Cup', AC: 1 }, { AA: 565, AB: 'League One', AC: 2 }, { AA: 566, AB: 'League Two', AC: 3 },
     { AA: 1421, AB: 'AVL', AC: 4 }, { AA: 564, AB: 'EFL Cup', AC: 5 }, { AA: 545, AB: 'La Liga', AC: 6 },
@@ -125,7 +134,7 @@ function meribetsPrematchList(nowMs, sport = null) {
         const league = football ? 564 + (i % 3) : 1421;
         data[id] = {
             AA: id, AB: football ? MERIBETS_FOOTBALL : MERIBETS_VOLLEYBALL, AC: league, AD: football ? 97257 : 9722, AE: 1,
-            AF: MERIBETS_TEAM + 2 * i, AG: MERIBETS_TEAM + 2 * i + 1,
+            AF: MERIBETS_TEAM + 2 * i, AG: MERIBETS_TEAM + 2 * i + 1, ...MERIBETS_LEAGUE_COUNTS[league],
             AI: nowMs + (count - i) * 3_600_000, AJ: false, AQ: `Home ${i}`, AR: `Away ${i}`, AT: `League ${league}`,
         };
     }
@@ -224,6 +233,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         forms: [],             // meribets' price calls: { path, form } - each POST's form, decrypted
         badForms: 0,           // POSTs whose form the mock meribets key did not open, or not in the site's encoding
         meribetsFootball: true, // false: football's pre-match list answers Status 0, as the site might while it offers no football
+        meribetsPopular: [],   // what POST /pc/AD032 lists: the site's popular leagues ({ AC league, AD sequence, ... })
         feedRequests: 0,       // subscribeToSports requests received
         lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
@@ -333,7 +343,15 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             case `${MERIBETS_API_PATH}/pc/AD020/1`: return send(200, { Status: 1, Data: MERIBETS_TEAM_NAMES });
             case `${MERIBETS_API_PATH}/pc/AD023`: return send(200, {
                 Status: 1,
-                Data: Object.fromEntries(Object.entries(MERIBETS_COUNTRIES).map(([id, name], n) => [id, { AA: Number(id), AB: name, AC: n + 1, AD: 'xx' }])),
+                Data: Object.fromEntries(Object.entries(MERIBETS_COUNTRIES).map(([id, name]) => [id, { AA: Number(id), AB: name, AC: MERIBETS_COUNTRY_SEQUENCES[id], AD: 'xx' }])),
+            });
+            case `${MERIBETS_API_PATH}/pc/AD016`: return send(200, {
+                Status: 1,
+                Data: {
+                    [MERIBETS_FOOTBALL]: { AA: MERIBETS_FOOTBALL, AB: 'Football', AC: MERIBETS_SPORT_SEQUENCES[MERIBETS_FOOTBALL], AD: true, AE: true },
+                    [MERIBETS_VOLLEYBALL]: { AA: MERIBETS_VOLLEYBALL, AB: 'Volleyball', AC: MERIBETS_SPORT_SEQUENCES[MERIBETS_VOLLEYBALL], AD: true, AE: true },
+                    12: { AA: 12, AB: 'Mixed Martial Arts', AC: 80, AD: true, AE: true },
+                },
             });
             case `${MERIBETS_API_PATH}/pc/AD024`: return send(200, { Status: 1, Data: MERIBETS_CATALOGUE });
             case `${MERIBETS_API_PATH}/pc/AD021/1`: return send(200, { Status: 1, Data: MERIBETS_MARKET_NAMES });
@@ -348,7 +366,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     function serveMeribetsPost(req, endpoint, body, send, res, cors) {
         const form = /^application\/x-www-form-urlencoded/.test(req.headers['content-type'] || '') ? opened(body.trim()) : null;
         const ids = form ? idsOfForm(form) : null;
-        const fits = endpoint === '/lc/AD009' ? form === '' : ids && ids.length <= MERIBETS_ODDS_BATCH;
+        const fits = endpoint === '/lc/AD009' ? form === '' : endpoint === '/pc/AD032' ? form === MERIBETS_POPULAR_FORM : ids && ids.length <= MERIBETS_ODDS_BATCH;
         if (form === null || !fits) {
             state.badForms++;
             return send(400, { Status: 0, Message: 'unreadable form' });
@@ -370,6 +388,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                 res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-type': 'Encrypted', 'access-control-expose-headers': 'X-Type', ...cors });
                 return res.end(sealed(JSON.stringify({ Status: 1, Data: data })));
             }
+            case '/pc/AD032': return send(200, { Status: 1, Data: state.meribetsPopular, Updated_Date: new Date().toISOString() });
             case '/lc/AD009': {
                 const now = Date.now();
                 const live = (id, home, away) => ({ AA: id, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: now - 1_800_000, AJ: false, AQ: home, AR: away, AT: 'League 564' });
@@ -471,6 +490,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setSocketMenu: (on) => { state.socketMenu = on; },
         setFeedMode: (mode) => { state.feedMode = mode; },
         setMeribetsFootball: (on) => { state.meribetsFootball = on; },
+        setMeribetsPopular: (leagues) => { state.meribetsPopular = leagues; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         // A text frame to every open socket - e.g. a SignalR record, as meribets' socket sends them ({...}\x1e)
         sendSocketText: (text) => { for (const socket of upgraded) if (!socket.destroyed) socket.write(wsFrame(1, Buffer.from(text))); },

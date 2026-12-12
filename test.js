@@ -16,12 +16,13 @@
 import './load-env.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
     FEED_LEAGUES, FEED_MATCHES, MERIBETS_API_PATH, MERIBETS_FOOTBALL, MERIBETS_FOOTBALL_MATCHES, MERIBETS_LIVE_MATCH, MERIBETS_ODDS_BATCH,
-    MERIBETS_OTHER_MATCHES, MERIBETS_TEAM, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
+    MERIBETS_OTHER_MATCHES, MERIBETS_POPULAR_FORM, MERIBETS_TEAM, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
 } from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
@@ -65,11 +66,12 @@ function client(base, headers = {}) {
             status: res.status, body, ms: Date.now() - t0,
             cache: res.headers.get('x-cache'), age: res.headers.get('age'), proxy: res.headers.get('x-proxy'),
             retryAfter: res.headers.get('retry-after'), staleReason: res.headers.get('x-stale-reason'), oddsCache: res.headers.get('x-odds-cache'),
+            etag: res.headers.get('etag'), encoding: res.headers.get('content-encoding'), vary: res.headers.get('vary'),
         };
     };
     return {
         base,
-        get: (pathname) => request(pathname),
+        get: (pathname, extraHeaders = {}) => request(pathname, { extraHeaders }),
         post: (pathname, { admin = true } = {}) => request(pathname, { method: 'POST', extraHeaders: admin ? { 'X-Proxy-Admin': '1' } : {} }),
         api: (endpoint, query = '') => request(`/api/fetch?endpoint=${encodeURIComponent(endpoint)}${query}`),
         json: async (pathname) => (await request(pathname)).body,
@@ -904,6 +906,138 @@ async function mockOdds({ upstream, launch, direct, ports }) {
     proxy.kill();
 }
 
+/** A GET with If-None-Match, as a cache revalidates (fetch would add Cache-Control: no-cache, which asks for a full answer). */
+const revalidate = (url, etag) => new Promise((resolve, reject) => {
+    http.get(url, { headers: { 'if-none-match': etag } }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+    }).on('error', reject);
+});
+
+async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
+    console.log("\n===== mock: the top feed - the best leagues' upcoming matches, their odds kept fresh (GET /api/top, /api/top/leagues) =====");
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    // Volleyball's league pinned; League 566 the site's popular one; League 565 left out; 19 matches: 10 + 6 + 3 of League 564.
+    // Odds at 60 calls a minute; the lists kept 10 minutes (CACHE_TTL_SCALE=10), so the mock's kickoffs (relative to each
+    // call) stay put while this runs.
+    const env = {
+        ...direct, TARGET_API_BASE: apiBase, STATE_DIR: path.join(tmp, 'top'), TOP_ENABLED: 'on', ODDS_ENABLED: 'on', MATCHES_ENABLED: 'off',
+        RESULTS_ENABLED: 'off', TOP_MATCHES: '19', TOP_LEAGUES: '1421', TOP_EXCLUDE_LEAGUES: '565', TOP_REFRESH_MINUTES: '0.05',
+        TOP_ODDS_CALLS_PER_MIN: '60', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', CACHE_TTL_SCALE: '10',
+    };
+    // Counted from before the start: the mock's counters are shared by every scenario of a run.
+    const formsBefore = upstream.state.forms.length;
+    const badBefore = upstream.state.badForms;
+    const forms = (endpoint) => upstream.state.forms.slice(formsBefore).filter((f) => f.path === endpoint).map((f) => f.form);
+    const idsOf = (form) => form.split('&').map((part) => Number(part.split('=')[1]));
+    upstream.setMeribetsPopular([{ AA: 97257, AB: MERIBETS_FOOTBALL, AC: 566, AD: 1, AE: 'England', AF: 'League 566' }]);
+    const first = launch('top-1', ports.instances[11], env, { ipc: true });
+    let c = client(first.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (TOP_ENABLED=on, TOP_MATCHES=19, TOP_LEAGUES=1421, TOP_EXCLUDE_LEAGUES=565)')) return first.kill();
+    const waitFor = async (what, ms = 30_000) => {
+        let last;
+        for (const giveUpAt = Date.now() + ms; Date.now() < giveUpAt; await sleep(250)) {
+            last = await c.json('/health').catch(() => null);
+            if (last && what(last)) break;
+        }
+        return last;
+    };
+    const volleyball = Array.from({ length: 10 }, (_, i) => 31_000_029 - i); // kicking off in 1-10 hours
+    const popular = [17, 14, 11, 8, 5, 2].map((i) => 31_000_000 + i);
+    const partial = [18, 15, 12].map((i) => 31_000_000 + i); // League 564's three earliest of seven
+
+    section("the leagues ranked: pinned first, then the site's popular ones, then by score; whole leagues while they fit");
+    let health = await waitFor((h) => h.top?.odds?.priced >= 19 && h.top?.oddsKeeper?.calls >= 2);
+    const leagues = await c.get('/api/top/leagues');
+    const row = (l) => `${l.rank} ${l.id} ${l.tier} ${l.selected}/${l.matches}${l.complete ? '' : ' partial'}`;
+    check(leagues.status === 200 && JSON.stringify(leagues.body?.leagues?.map(row)) === JSON.stringify(['1 1421 pinned 10/10', '2 566 popular 6/6', '3 564 ranked 3/7 partial']),
+        `/api/top/leagues -> ${leagues.status}: ${JSON.stringify(leagues.body?.leagues?.map(row))}`);
+    const efl = leagues.body?.leagues?.[2];
+    check(efl?.name === 'EFL Cup' && efl.depth === 120 && efl.bets === 7 && JSON.stringify(efl.sequences) === '{"sport":1,"country":2,"league":5}'
+        && efl.score > leagues.body.leagues[1].score && leagues.body.leagues[0].parts.sport === 0,
+    `League 564 scored on depth ${efl?.depth}, bets ${efl?.bets}, sequences ${JSON.stringify(efl?.sequences)}: ${efl?.score} - above the popular one, `
+        + `which comes first all the same; volleyball has no place in the operator's order (sport part ${leagues.body?.leagues?.[0]?.parts?.sport})`);
+    const all = await c.json('/api/top/leagues?all=1');
+    const left = all.leagues?.find((l) => l.id === 565);
+    check(all.total === 4 && left?.excludedBy === 'TOP_EXCLUDE_LEAGUES' && left.rank === null && left.selected === 0,
+        `?all=1 adds League 565, left out by ${left?.excludedBy}`);
+
+    section('the matches: league by league, by kickoff, with their main odds');
+    const feed = await c.get('/api/top');
+    const ids = feed.body?.matches?.map((m) => m.id);
+    check(feed.status === 200 && feed.body?.total === 19 && JSON.stringify(ids) === JSON.stringify([...volleyball, ...popular, ...partial]) && feed.body.stale === false,
+        `/api/top -> ${feed.status}, ${feed.body?.total} matches in rank order, stale ${feed.body?.stale}`);
+    const m0 = feed.body?.matches?.[0];
+    const market = (m, n) => m?.markets?.[n]?.lines?.map((l) => `${l.line}: ${l.selections.map((s) => `${s.name} ${s.price}`).join(', ')}`).join(' | ');
+    check(m0?.sport === 'Volleyball' && m0.country === 'Austria' && m0.home === 'Home 29' && typeof m0.oddsAt === 'string'
+        && feed.body.matches.every((m) => m.markets?.length === 2 && m.markets[1].lines.length === 1 && m.markets[1].lines[0].line === 2.5),
+    `each with its main markets, main line only: ${m0?.home} v ${m0?.away} - ${market(m0, 0)} / ${market(m0, 1)}`);
+    const sizes = forms('/pc/AD028').map((f) => idsOf(f).length);
+    check(JSON.stringify(sizes) === '[10,9]' && idsOf(forms('/pc/AD028')[0]).sort().join() === [...volleyball].sort().join()
+        && upstream.state.badForms === badBefore, `two price calls, the nearest kickoffs first: ${JSON.stringify(sizes)} matches (bad forms: ${upstream.state.badForms - badBefore})`);
+    check(JSON.stringify(forms('/pc/AD032')) === JSON.stringify([MERIBETS_POPULAR_FORM]), `the popular leagues asked for once, as the site asks: ${JSON.stringify(forms('/pc/AD032'))}`);
+    const byKickoff = (await c.json('/api/top?order=kickoff')).matches?.map((m) => m.kickoff);
+    check(byKickoff?.length === 19 && byKickoff.every((k, i) => i === 0 || k >= byKickoff[i - 1]), '?order=kickoff -> by kickoff');
+    const filtered = await Promise.all(['?league=564', '?sport=154830', '?country=97257'].map(async (q) => (await c.json(`/api/top${q}`)).matches?.map((m) => m.id)));
+    check(JSON.stringify(filtered[0]) === JSON.stringify(partial) && filtered[1]?.length === 10 && filtered[2]?.length === 9,
+        `filters: ?league=564 -> ${filtered[0]?.length}, ?sport=154830 -> ${filtered[1]?.length}, ?country=97257 -> ${filtered[2]?.length}`);
+    const plain = await c.json('/api/top?odds=0');
+    check(plain.matches?.length === 19 && plain.matches.every((m) => !('markets' in m) && !('oddsAt' in m)), '?odds=0 -> the matches without their odds');
+
+    section('readers: only what changed since (next -> since), ETags, gzip');
+    const since = await c.json(`/api/top?since=${feed.body?.next}`);
+    check(since.total === 0 && since.matches?.length === 0 && since.removed?.length === 0 && since.next === feed.body?.next && since.reset === false,
+        `?since=${feed.body?.next} -> nothing changed (${since.matches?.length} matches, ${since.removed?.length} removed)`);
+    const status304 = await revalidate(`${first.url}/api/top`, feed.etag);
+    check(Boolean(feed.etag) && status304 === 304, `If-None-Match ${feed.etag} -> ${status304} (expected 304)`);
+    const zipped = await c.get('/api/top', { 'Accept-Encoding': 'gzip' });
+    check(zipped.encoding === 'gzip' && /accept-encoding/i.test(zipped.vary || '') && zipped.body?.total === 19, `Accept-Encoding: gzip -> Content-Encoding ${zipped.encoding}, Vary ${zipped.vary}`);
+    for (const bad of ['?sport=x', '?since=-1', '?since=1&offset=1', '?odds=yes', '?order=name', '?limit=0', '/leagues?all=yes']) {
+        const r = await c.get(`/api/top${bad}`);
+        check(r.status === 400, `/api/top${bad} -> ${r.status} (expected 400)`);
+    }
+
+    section('/health: the feed, how fresh its prices are, the keeper idle while nothing is due');
+    await sleep(3000);
+    health = await c.json('/health');
+    const t = health.top;
+    check(t?.matches === 19 && t.odds?.priced === 19 && t.odds.withMarkets === 19 && t.odds.overdue === 0 && t.stale === false && t.refresher?.lastError === null,
+        `/health top: ${t?.matches} matches, ${t?.odds?.priced} priced, ${t?.odds?.overdue} overdue, stale ${t?.stale}, refresher error ${JSON.stringify(t?.refresher?.lastError)}`);
+    check(t?.oddsKeeper?.calls === 2 && t.oddsKeeper.failures === 0 && t.oddsKeeper.waitingFor === 'matches due' && forms('/pc/AD028').length === 2,
+        `the keeper made ${t?.oddsKeeper?.calls} calls and waits for ${t?.oddsKeeper?.waitingFor}: no call while nothing is due`);
+    check(health.status === 'ready', `status ${health.status}`);
+    const code = await Promise.race([first.stop(), sleep(20_000).then(() => 'timeout')]);
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'top', 'top.json'), 'utf8'));
+    check(code === 0 && saved.entries?.length === 19 && saved.entries.every((e) => e.markets?.length === 2), `graceful stop saved the feed: ${saved.entries?.length} matches with their odds (exit ${code})`);
+
+    section('a restart serves the saved feed at once - stale until its first selection - and readers from before it start over once');
+    upstream.setApiMode('block403'); // the site refuses the proxy's calls at first: nothing but the file to serve
+    const second = launch('top-2', ports.instances[11], { ...env, TOP_MATCHES: '12', BLOCK_BACKOFF_STEPS_MS: '500,1000', BLOCK_PAUSE_MS: '2000' });
+    c = client(second.url);
+    let early = null;
+    for (const giveUpAt = Date.now() + 20_000; Date.now() < giveUpAt && early?.status !== 200; await sleep(200)) early = await c.get('/api/top').catch(() => null);
+    check(early?.status === 200 && early.body?.total === 19 && early.body.stale === true && early.body.next > feed.body?.next
+        && early.body.matches.every((m) => m.markets?.length === 2), `/api/top at once -> ${early?.status}, ${early?.body?.total} matches from the file, stale ${early?.body?.stale}`);
+    const oldEtag = await revalidate(`${second.url}/api/top`, feed.etag);
+    check(oldEtag === 200 && early.etag !== feed.etag, `the first run's ETag does not match the second run's feed (${oldEtag})`);
+    check(/\[top\] up to 12 matches .*\(19 matches read back, saved /.test(second.log()), 'the startup log says what was read back');
+    await waitForReady(c);
+    health = await waitFor((h) => h.top?.refresher?.runs >= 1 || h.top?.refresher?.failuresInARow >= 1, 20_000);
+    upstream.setApiMode('ok');
+    health = await waitFor((h) => Boolean(h.top?.refresher?.lastOkAt), 30_000);
+    const now = await c.json('/api/top');
+    check(now.total === 12 && JSON.stringify(now.matches?.map((m) => m.id)) === JSON.stringify([...volleyball, ...popular.slice(0, 2)]) && now.stale === false,
+        `once the site answers: ${now.total} matches (TOP_MATCHES=12: volleyball's ten and League 566's two earliest), stale ${now.stale}`);
+    const carryOn = await c.json(`/api/top?since=${early.body?.next}`);
+    const expectedGone = [...popular.slice(2), ...partial].sort().join();
+    check(carryOn.reset === false && [...(carryOn.removed ?? [])].sort().join() === expectedGone,
+        `?since=<next of the read at once> -> the 7 that left as removed (${carryOn.removed?.length}), no reset`);
+    const before = await c.json(`/api/top?since=${feed.body?.next}`);
+    check(before.reset === true && before.total === 12 && before.matches?.length === 12 && before.removed?.length === 0,
+        `?since=<the first run's next> -> reset ${before.reset}: the whole feed (${before.matches?.length} matches) - a place from before a restart can't be trusted`);
+    second.kill();
+}
+
 async function mockBackoff({ upstream, launch, direct, ports }) {
     console.log('\n===== mock: 403 backoff sequence and pause =====');
     const steps = [500, 1500, 6000];
@@ -1177,7 +1311,7 @@ async function runMock() {
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28, base + 29, base + 30, base + 31],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28, base + 29, base + 30, base + 31, base + 32],
     };
     console.log(`Mock run: fake meribets.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
@@ -1200,7 +1334,7 @@ async function runMock() {
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
         : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockOdds, mockLeagues, mockResultsRefresher,
-            mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
+            mockTopFeed, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {
@@ -1217,6 +1351,7 @@ async function runMock() {
             upstream.setRefuseSockets(false);
             upstream.setSocketMenu(true);
             upstream.setFeedMode('ok');
+            upstream.setMeribetsPopular([]);
             upstream.state.proxies.forEach((_, i) => upstream.setProxyMode(i, 'ok'));
         }
     } finally {

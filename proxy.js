@@ -17,14 +17,15 @@ import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 import { ResultsBook, resultsSourceOf } from './results.js';
 import {
-    COUNTRIES_PATH, COUNTRY_NAMES_PATH, EVENT_PREMATCH, LEAGUES_PATH, LEAGUE_NAMES_PATH, MATCH_LIST_PATHS, SPORT_NAMES_PATH, TEAM_NAMES_PATH,
-    countriesOf, leagueCatalogue, leaguesOf, listEvent, listEvents, mergeLists, namesOf, upcomingMatches,
+    COUNTRIES_PATH, COUNTRY_NAMES_PATH, EVENT_PREMATCH, LEAGUES_PATH, LEAGUE_NAMES_PATH, MATCH_LIST_PATHS, SPORTS_LIST_PATH, SPORT_NAMES_PATH,
+    TEAM_NAMES_PATH, countriesOf, leagueCatalogue, leaguesOf, listEvent, listEvents, mergeLists, namesOf, sequencesOf, upcomingEvents, upcomingMatches,
 } from './matches.js';
 import {
     ALL_ODDS_PATH, BATCH, FORM_TYPE, KEYS_PATH, LIVE_ALL_ODDS_PATH, LIVE_LIST_PATH, MAIN_ODDS_PATH, MARKET_NAMES_PATH,
     decryptAnswer, eventMarkets, formEncode, marketNamesOf, oddsByEvent, parseKeys, requestBody,
 } from './odds.js';
-import zlibDebug from 'node:zlib';
+import { POPULAR_LEAGUES_FORM, POPULAR_LEAGUES_PATH, TopFeed, WEIGHTS, popularLeaguesOf, rankLeagues, selectTop } from './top.js';
+import zlib from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
 
@@ -128,6 +129,8 @@ const cookiesOnDisk = cookieStore.load();
 const feed = new FeedState({ refreshMs: config.FEED_REFRESH_MS, timeoutMs: config.FEED_TIMEOUT_MS, staleMs: config.FEED_STALE_MS });
 const results = new ResultsBook({ keepMs: config.RESULTS_KEEP_MS, file: config.RESULTS_ENABLED ? config.RESULTS_FILE : null, logger });
 const resultsOnDisk = results.load();
+const top = new TopFeed({ file: config.TOP_ENABLED ? config.TOP_FILE : null, oddsAgeScale: config.TOP_ODDS_AGE_SCALE, logger });
+const topOnDisk = top.load(); // served at once, marked stale until the first selection of this run
 
 // ---------------------------------------------------------------------------
 // State
@@ -155,6 +158,9 @@ const RESULTS_SAVE_MS = 30_000;
 let resultsTimer = null;
 let feedTimer = null;
 let refreshTimer = null;
+let topTimer = null;
+let topOddsTimer = null;
+let topSaveTimer = null;
 let orphanSweep = Promise.resolve(); // browsers launch only after leftover Chrome processes are gone
 
 // ---------------------------------------------------------------------------
@@ -611,7 +617,7 @@ async function createSession(route, browser) {
         if (process.env.DEBUG_RESULTS && value?.target === 'ReceiveEventUpdates') {
             try {
                 const c = value.arguments.at(-1) === true;
-                for (const u of (c ? JSON.parse(zlibDebug.gunzipSync(Buffer.from(value.arguments[0], 'base64'))) : value.arguments[0]) ?? []) {
+                for (const u of (c ? JSON.parse(zlib.gunzipSync(Buffer.from(value.arguments[0], 'base64'))) : value.arguments[0]) ?? []) {
                     if (u.AI === 3 && !results.results.has(u.AA)) log(`[results] DEBUG finished ${u.AA} ${u.AF} known=${results.events.has(u.AA)} events=${results.events.size} c=${c}`);
                 }
             } catch (e) { log('[results] DEBUG', e.message); }
@@ -1467,10 +1473,12 @@ const CACHE_RULES = [
     // meribets' match lists and name lists (sports, countries, leagues, teams, the country list and the league catalogue),
     // which GET /api/matches, GET /api/leagues and the results refresher read (matches.js) - and /api/fetch with them. The
     // site itself reloads league names hourly and country names daily.
-    ...(config.MATCHES_ENABLED || config.ODDS_ENABLED || config.RESULTS_ENABLED ? [{ prefix: '/pc/AD009/', ttlMs: 60_000, staleMs: 10 * 60_000 }] : []),
-    ...(config.MATCHES_ENABLED || config.RESULTS_ENABLED ? [
+    ...(config.MATCHES_ENABLED || config.ODDS_ENABLED || config.RESULTS_ENABLED || config.TOP_ENABLED ? [{ prefix: '/pc/AD009/', ttlMs: 60_000, staleMs: 10 * 60_000 }] : []),
+    ...(config.MATCHES_ENABLED || config.RESULTS_ENABLED || config.TOP_ENABLED ? [
         SPORT_NAMES_PATH, COUNTRY_NAMES_PATH, LEAGUE_NAMES_PATH, TEAM_NAMES_PATH, COUNTRIES_PATH, LEAGUES_PATH,
     ].map((path) => ({ prefix: path.replace(/\/\d+$/, '/'), ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 })) : []), // /pc/AD017/1 -> /pc/AD017/
+    // ...what the top feed reads besides (top.js): the sports with the operator's order, and its popular leagues (POSTed).
+    ...(config.TOP_ENABLED ? [SPORTS_LIST_PATH, POPULAR_LEAGUES_PATH].map((path) => ({ prefix: path, ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 })) : []),
     // ...and what GET /api/odds asks for (odds.js): prices - each form POSTed cached on its own - the live list, market
     // names, and the key the POSTs are encrypted with. The results refresher reads the live list too.
     ...(config.ODDS_ENABLED ? [
@@ -1479,10 +1487,8 @@ const CACHE_RULES = [
         { prefix: `${LIVE_ALL_ODDS_PATH}/`, ttlMs: 5_000, staleMs: 30_000 },
         { prefix: MARKET_NAMES_PATH.replace(/[^/]*$/, ''), ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
     ] : []),
-    ...(config.ODDS_ENABLED || config.RESULTS_ENABLED ? [
-        { prefix: LIVE_LIST_PATH, ttlMs: 10_000, staleMs: 60_000 },
-        { prefix: KEYS_PATH, ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
-    ] : []),
+    ...(config.ODDS_ENABLED || config.RESULTS_ENABLED ? [{ prefix: LIVE_LIST_PATH, ttlMs: 10_000, staleMs: 60_000 }] : []),
+    ...(config.ODDS_ENABLED || config.RESULTS_ENABLED || config.TOP_ENABLED ? [{ prefix: KEYS_PATH, ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 }] : []),
     // Rules for further endpoints go here. TTLs by how fast the data changes, as used for the previous target:
     // { prefix: '/api/...', ttlMs: 10_000, staleMs: 2 * 60_000 },            // live lists (prematch events)
     // { prefix: '/api/...', ttlMs: 5 * 60_000, staleMs: 60 * 60_000 },       // lobbies, catalogs
@@ -1637,7 +1643,8 @@ function sendEntry(res, entry, state) {
 
 /**
  * `degraded` only for trouble that lasts: the 10-minute pause after refusals in a row, the circuit opening again,
- * proxies all benched, a WebSocket feed gone quiet, no sports-feed snapshot for FEED_STALE_MIN. A single refusal (the
+ * proxies all benched, a WebSocket feed gone quiet, no sports-feed snapshot for FEED_STALE_MIN, no top-feed selection
+ * for TOP_STALE_MS. A single refusal (the
  * gate closed for a minute or three) or a first circuit opening is over by the caller's next read and answered from
  * cache meanwhile - reported as degraded, it raised outage alerts for minutes in which nothing was missing (mr-z1,
  * 10-11 Dec 2026).
@@ -1646,7 +1653,7 @@ function overallStatus() {
     const primary = primaryRoute();
     if (!hasLiveSession(primary)) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
     const degraded = backoff.check().paused || (breaker.state === 'open' && breaker.opens > 1) || proxyPool.snapshot().fallbackToDirect
-        || socketsStale(primary, primary.session) || feed.stale();
+        || socketsStale(primary, primary.session) || feed.stale() || topOverdue();
     return degraded ? 'degraded' : 'ready';
 }
 
@@ -1734,6 +1741,24 @@ app.get('/health', (req, res) => {
                 lastError: refresher.lastError && { ...refresher.lastError, at: iso(refresher.lastError.at) },
             } : null,
         },
+        top: config.TOP_ENABLED ? {
+            enabled: true, stale: topStale(now), ...top.snapshot(now),
+            settings: {
+                maxMatches: config.TOP_MATCHES, days: config.TOP_DAYS_MS / 86_400_000, everyMin: config.TOP_REFRESH_MS / 60_000,
+                pinned: config.TOP_LEAGUES, excluded: config.TOP_EXCLUDE_LEAGUES, sports: config.TOP_SPORTS,
+            },
+            refresher: {
+                runs: topRun.runs, running: topRun.running, lastRunAt: iso(topRun.lastRunAt), lastOkAt: iso(topRun.lastOkAt), nextAt: iso(topRun.nextAt),
+                failuresInARow: topRun.failuresInARow, lastError: topRun.lastError && { ...topRun.lastError, at: iso(topRun.lastError.at) },
+                upcoming: topRun.last?.upcoming ?? null, leagues: topRun.last?.leagues ?? null,
+            },
+            oddsKeeper: TOP_ODDS ? {
+                callsPerMin: config.TOP_ODDS_CALLS_PER_MIN, ageScale: config.TOP_ODDS_AGE_SCALE, calls: topOdds.calls, matches: topOdds.matches,
+                changed: topOdds.changed, failures: topOdds.failures, failuresInARow: topOdds.failuresInARow, running: topOdds.running,
+                waitingFor: topOdds.waiting, lastCallAt: iso(topOdds.lastCallAt), lastOkAt: iso(topOdds.lastOkAt), nextAt: iso(topOdds.nextAt),
+                lastError: topOdds.lastError && { ...topOdds.lastError, at: iso(topOdds.lastError.at) },
+            } : null,
+        } : { enabled: false },
         upstream: {
             circuit: breaker.state,
             failuresInARow: breaker.failures,
@@ -2011,10 +2036,14 @@ function timeParam(value) {
 }
 
 const parsedBodies = new WeakMap(); // cache entry -> its JSON, so a list of several MB is not parsed again for every request
+/** A cached answer's JSON, kept as long as the entry: for the match lists, which many requests read. */
 function entryJson(entry) {
     if (!parsedBodies.has(entry)) parsedBodies.set(entry, JSON.parse(entry.body.toString('utf8')));
     return parsedBodies.get(entry);
 }
+/** An answer's JSON, not kept: for answers read into something smaller (names) or read once (prices) - kept parsed for as
+ * long as the cache keeps them (an hour, during a pause), price answers of 100-200 KB each would hold a lot of memory. */
+const parseBody = (entry) => JSON.parse(entry.body.toString('utf8'));
 
 /** One answer for several cached ones: X-Cache STALE if any is, else MISS, else COALESCED, else HIT; the oldest copy's time. */
 function combined(answers) {
@@ -2053,7 +2082,7 @@ let latestNames = {};
 
 /**
  * The site's names, through the cache (each list kept an hour, CACHE_RULES): { sports, countries, leagues, teams,
- * catalogue } - Maps, as matches.js namedEvent and leaguesOf take them. Sport names the session pages taught results.js
+ * catalogue, countrySequences } - Maps, as matches.js namedEvent and leaguesOf (and top.js rankLeagues) take them. Sport names the session pages taught results.js
  * stand in for missing ones. A list the site does not give (upstream trouble, an answer that is no list) is logged and
  * stands in with what it gave last (empty if never): names are a nicety, never a reason to fail.
  */
@@ -2064,7 +2093,7 @@ async function siteNames(deadline) {
         const answer = answers[i];
         try {
             if (answer.status === 'rejected') throw answer.reason;
-            if (!nameListOf.has(answer.value.entry)) nameListOf.set(answer.value.entry, read(entryJson(answer.value.entry)));
+            if (!nameListOf.has(answer.value.entry)) nameListOf.set(answer.value.entry, read(parseBody(answer.value.entry)));
             lists[key] = nameListOf.get(answer.value.entry);
         } catch (err) {
             logEvery(10 * 60_000, `names-${path}`, logWarn, `[names] no names from ${path}: ${err.message}`);
@@ -2079,6 +2108,7 @@ async function siteNames(deadline) {
         leagues: lists.leagues ?? latestNames.leagues ?? new Map(),
         teams: lists.teams ?? latestNames.teams ?? new Map(),
         catalogue: lists.catalogue ?? latestNames.catalogue ?? new Map(),
+        countrySequences: lists.countryList ? sequencesOf(lists.countryList) : latestNames.countrySequences ?? new Map(),
     };
     latestNames = names;
     return names;
@@ -2278,7 +2308,7 @@ async function getFromSite(path, { deadline, fresh = false }) {
 
 function readPrices(entry, path) {
     try {
-        return oddsByEvent(entryJson(entry));
+        return oddsByEvent(parseBody(entry));
     } catch (err) {
         cacheDelete(resolveApiUrl(KEYS_PATH).href); // the site may have failed to read the form: a new key, maybe
         throw new HttpError(502, `${err.message} - the site's answer to ${path}`);
@@ -2301,7 +2331,7 @@ const marketNamesByEntry = new WeakMap(); // cache entry of MARKET_NAMES_PATH ->
 async function marketNames(deadline) {
     try {
         const { entry } = await cachedApi(resolveApiUrl(MARKET_NAMES_PATH), { deadline });
-        if (!marketNamesByEntry.has(entry)) marketNamesByEntry.set(entry, marketNamesOf(entryJson(entry)));
+        if (!marketNamesByEntry.has(entry)) marketNamesByEntry.set(entry, marketNamesOf(parseBody(entry)));
         return marketNamesByEntry.get(entry);
     } catch (err) {
         logEvery(10 * 60_000, 'odds-names', logWarn, `[odds] no market names (${MARKET_NAMES_PATH}): ${err.message}`);
@@ -2437,6 +2467,277 @@ app.get('/api/odds/:id', async (req, res) => {
     }
 });
 
+// ---------------------------------------------------------------------------
+// Top feed (top.js; GET /api/top, GET /api/top/leagues): the upcoming matches of the site's best leagues, up to
+// TOP_MATCHES, chosen again every TOP_REFRESH_MINUTES from its lists and names (through the cache, like /api/matches),
+// and their main odds kept by a background keeper making at most TOP_ODDS_CALLS_PER_MIN price calls a minute, the most
+// overdue matches first. Reads are answered from memory: ETags, gzip, and `since` for only what changed.
+// ---------------------------------------------------------------------------
+
+const TOP_ODDS = config.TOP_ENABLED && config.ODDS_ENABLED && config.TOP_ODDS_CALLS_PER_MIN > 0;
+const TOP_WAIT_MS = 5_000; // how often to look again while no session page is up or upstream is held back
+const TOP_SAVE_MS = 5 * 60_000; // TOP_FILE is written at most this often while the feed changes, and on shutdown
+const TOP_STALE_MS = Math.max(15 * 60_000, 5 * config.TOP_REFRESH_MS); // no selection for this long: stale, and degraded
+const TOP_RETRY_MS = 15_000; // a failed selection is tried again after this, doubling, up to TOP_REFRESH_MINUTES
+const TOP_BACKOFF_MAX_MS = 10 * 60_000; // the longest wait of the odds keeper after failed calls in a row
+const GZIP_MIN_BYTES = 1024;
+const gzipAsync = promisify(zlib.gzip);
+const jittered = (ms) => Math.round(ms * (0.8 + Math.random() * 0.4));
+const topRun = { runs: 0, running: false, lastRunAt: 0, lastOkAt: 0, lastError: null, nextAt: 0, failuresInARow: 0, last: null };
+const topOdds = {
+    calls: 0, matches: 0, changed: 0, failures: 0, failuresInARow: 0, running: false, waiting: null, lastCallAt: 0, lastOkAt: 0, lastError: null, nextAt: 0,
+};
+const topSignals = { sportSequences: new Map(), popular: [] }; // what the site gave last: it stands in when the site gives none
+const derivedOf = new WeakMap(); // cache entry -> what the top feed read from it (the sports' order, the popular leagues)
+const derived = (entry, read) => {
+    if (!derivedOf.has(entry)) derivedOf.set(entry, read(parseBody(entry)));
+    return derivedOf.get(entry);
+};
+let topGzip = { version: -1, bodies: new Map() }; // full reads gzipped, by ETag, for the feed as it is now
+
+/** No selection for TOP_STALE_MS, since the start or the last one: /health reports degraded. */
+const topOverdue = (now = Date.now()) => config.TOP_ENABLED && now - (topRun.lastOkAt || startedAt) > TOP_STALE_MS;
+/** What /api/top calls stale: no selection in this run yet (the feed empty, or the copy read back from TOP_FILE), or overdue. */
+const topStale = (now = Date.now()) => config.TOP_ENABLED && (!topRun.lastOkAt || topOverdue(now));
+
+/**
+ * One selection (top.js): the site's upcoming matches kicking off within TOP_DAYS, their leagues ranked, the best
+ * TOP_MATCHES of them into the feed. The match lists come through the cache; names, the sports' order and the popular
+ * leagues stand in with what the site gave last when it gives none. Throws when there is no match list.
+ */
+async function refreshTop() {
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    const names = siteNames(deadline); // never fails
+    const sports = cachedApi(resolveApiUrl(SPORTS_LIST_PATH), { deadline }).then(({ entry }) => derived(entry, sequencesOf)).catch((err) => {
+        logEvery(10 * 60_000, 'top-sports', logWarn, `[top] no order of sports from ${SPORTS_LIST_PATH}: ${err.message}`);
+        return null;
+    });
+    const popular = postToSite(POPULAR_LEAGUES_PATH, POPULAR_LEAGUES_FORM, { deadline }).then(({ entry }) => derived(entry, popularLeaguesOf)).catch((err) => {
+        logEvery(10 * 60_000, 'top-popular', logWarn, `[top] no popular leagues from ${POPULAR_LEAGUES_PATH}: ${err.message}`);
+        return null;
+    });
+    const { merged, list } = await mergedPrematch({ deadline });
+    const [known, sportSequences, popularIds] = await Promise.all([names, sports, popular]);
+    if (sportSequences) topSignals.sportSequences = sportSequences;
+    if (popularIds) topSignals.popular = popularIds;
+    const now = Date.now();
+    const events = upcomingEvents(merged).filter((e) => e.kickoffMs !== null && e.kickoffMs > now && e.kickoffMs <= now + config.TOP_DAYS_MS);
+    const { ranked, excluded } = rankLeagues(events, {
+        names: known, sportSequences: topSignals.sportSequences, countrySequences: known.countrySequences, popular: topSignals.popular,
+    }, { pinned: config.TOP_LEAGUES, exclude: config.TOP_EXCLUDE_LEAGUES, sports: config.TOP_SPORTS, kept: top.leagueIds() });
+    const selection = selectTop(ranked, config.TOP_MATCHES);
+    top.update({ ...selection, ranked, excluded, names: known, listAt: list.storedAt });
+    return {
+        upcoming: events.length, leagues: ranked.length + excluded.length, matches: top.entries.size, chosen: selection.chosen.size,
+        listState: list.state, staleReason: list.staleReason,
+    };
+}
+
+/** The selection: its first once a session page is up, then every TOP_REFRESH_MINUTES ±20% - sooner after a failure - one at a time. */
+function startTopRefresher() {
+    if (!config.TOP_ENABLED) return;
+    const schedule = (ms) => {
+        if (pool.shuttingDown) return;
+        topRun.nextAt = Date.now() + ms;
+        topTimer = setTimeout(tick, ms);
+        topTimer.unref();
+    };
+    const tick = async () => {
+        if (!hasLiveSession(primaryRoute()) || !backoff.check().open) return schedule(TOP_WAIT_MS);
+        topRun.running = true;
+        let ok = false;
+        try {
+            const r = await refreshTop();
+            topRun.last = r;
+            // Lists the cache stood in with (upstream unavailable) make a selection, but not a fresh one.
+            ok = r.listState !== 'STALE';
+            topRun.lastError = ok ? null : { at: Date.now(), message: `the site's lists came from the cache: ${r.staleReason}` };
+            if (ok) {
+                const first = !topRun.lastOkAt;
+                topRun.lastOkAt = Date.now();
+                const line = `[top] ${r.matches} matches of ${r.chosen} leagues in the feed (of ${r.upcoming} upcoming matches in ${r.leagues} leagues `
+                    + `kicking off within ${config.TOP_DAYS_MS / 86_400_000} days)`;
+                if (first) log(line);
+                else logEvery(30 * 60_000, 'top-selected', log, line);
+            }
+        } catch (err) {
+            topRun.lastError = { at: Date.now(), message: err.message };
+            logEvery(10 * 60_000, 'top-refresh', logWarn, `[top] could not choose the matches: ${err.message}`);
+        } finally {
+            topRun.running = false;
+            topRun.runs++;
+            topRun.lastRunAt = Date.now();
+        }
+        topRun.failuresInARow = ok ? 0 : topRun.failuresInARow + 1;
+        return schedule(ok ? jittered(config.TOP_REFRESH_MS) : Math.min(config.TOP_REFRESH_MS, TOP_RETRY_MS * 2 ** (topRun.failuresInARow - 1)));
+    };
+    schedule(TOP_WAIT_MS);
+}
+
+/**
+ * One price call for the feed: the main markets of the matches most overdue (top.js due), POSTed as the site's pages
+ * POST them - not cached: the feed keeps what it needs of the answer, and the rest (100-200 KB a call) goes. Null when
+ * no match is due.
+ */
+async function keepTopOdds() {
+    const ids = top.due(Date.now(), BATCH);
+    if (!ids.length) return null;
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    const value = [...ids].sort((a, b) => a - b);
+    const keys = await siteKeys(deadline);
+    const request = { method: 'POST', form: formEncode(value), body: requestBody(value, keys), contentType: FORM_TYPE, credentials: 'include', keys };
+    const url = resolveApiUrl(MAIN_ODDS_PATH);
+    const t0 = Date.now();
+    const entry = await untilDeadline(fetchApi(url, deadline, url.pathname, request), deadline);
+    let byEvent;
+    try {
+        byEvent = oddsByEvent(parseBody(entry));
+    } catch (err) {
+        top.failed(ids); // the site answered, but not with prices: these matches wait apart, should one of them be the cause
+        cacheDelete(resolveApiUrl(KEYS_PATH).href); // it may have failed to read the form: a new key, maybe
+        throw new HttpError(502, `${err.message} - the site's answer to ${MAIN_ODDS_PATH}`);
+    }
+    const changed = top.setOdds(ids, byEvent, { marketNames: await marketNames(deadline), at: entry.storedAt });
+    if (process.env.DEBUG_TOP) log(`[top] prices of ${ids.length} matches in ${Date.now() - t0}ms, ${changed} changed`);
+    return { ids, changed };
+}
+
+/**
+ * The odds keeper: a price call every 60/TOP_ODDS_CALLS_PER_MIN seconds (±20%) while matches are due, one at a time.
+ * It makes way for the proxy's readers (calls waiting for the pacer), waits while no session page is up or upstream is
+ * held back (403/429 backoff, the circuit open), and longer after failed calls in a row.
+ */
+function startTopOdds() {
+    if (!TOP_ODDS) return;
+    const everyMs = 60_000 / config.TOP_ODDS_CALLS_PER_MIN;
+    const schedule = (ms, waiting) => {
+        if (pool.shuttingDown) return;
+        topOdds.waiting = waiting;
+        topOdds.nextAt = Date.now() + ms;
+        topOddsTimer = setTimeout(tick, ms);
+        topOddsTimer.unref();
+    };
+    const tick = async () => {
+        if (!hasLiveSession(primaryRoute())) return schedule(TOP_WAIT_MS, 'a session page');
+        const gate = backoff.check();
+        if (!gate.open) return schedule(Math.max(TOP_WAIT_MS, Math.min(gate.retryInMs, 60_000)), 'the 403/429 backoff');
+        if (breaker.state === 'open' && Date.now() < breaker.openUntil) return schedule(Math.max(TOP_WAIT_MS, breaker.openUntil - Date.now()), 'the circuit');
+        if (pacer.bucket.waiting > 0) return schedule(jittered(everyMs), "the proxy's readers");
+        topOdds.running = true;
+        try {
+            const done = await keepTopOdds();
+            if (!done) return schedule(jittered(everyMs), 'matches due');
+            Object.assign(topOdds, { lastCallAt: Date.now(), lastOkAt: Date.now(), failuresInARow: 0, lastError: null });
+            topOdds.calls++;
+            topOdds.matches += done.ids.length;
+            topOdds.changed += done.changed;
+            return schedule(jittered(everyMs), null);
+        } catch (err) {
+            const e = toHttpError(err);
+            topOdds.lastError = { at: Date.now(), message: e.message };
+            // Held back (the backoff, the circuit, a full queue): no call went out, and none failed.
+            if (e.gateClosed || e.status === 503) return schedule(TOP_WAIT_MS, 'upstream');
+            topOdds.calls++;
+            topOdds.failures++;
+            topOdds.failuresInARow++;
+            topOdds.lastCallAt = Date.now();
+            logEvery(10 * 60_000, 'top-odds', logWarn, `[top] a price call failed (${topOdds.failuresInARow} in a row): ${e.message}`);
+            return schedule(Math.min(everyMs * 2 ** topOdds.failuresInARow, TOP_BACKOFF_MAX_MS), 'after failed calls');
+        } finally {
+            topOdds.running = false;
+        }
+    };
+    schedule(TOP_WAIT_MS, 'a session page');
+}
+
+/** TOP_FILE, at most every TOP_SAVE_MS (`force`: now) - when the feed changed. Never throws. */
+function saveTop({ force = false } = {}) {
+    if (!config.TOP_ENABLED || (!force && Date.now() - top.savedAt < TOP_SAVE_MS)) return;
+    try {
+        top.save();
+    } catch (err) {
+        logEvery(10 * 60_000, 'top-save', logError, `[top] could not save ${relative(config.TOP_FILE)}: ${err.message}`);
+    }
+}
+
+/** JSON text, gzipped when the reader takes gzip and it is worth it; a full read's gzip is kept until the feed changes. */
+async function sendJsonText(req, res, text, { etag, keep = false }) {
+    res.type('application/json');
+    res.vary('Accept-Encoding');
+    res.set('ETag', etag);
+    if (text.length < GZIP_MIN_BYTES || !/\bgzip\b/i.test(req.get('accept-encoding') || '')) return res.send(text);
+    if (topGzip.version !== top.version) topGzip = { version: top.version, bodies: new Map() };
+    let body = keep ? topGzip.bodies.get(etag) : null;
+    if (!body) {
+        body = await gzipAsync(text);
+        if (keep && topGzip.bodies.size < 16) topGzip.bodies.set(etag, body);
+    }
+    res.set('Content-Encoding', 'gzip');
+    return res.send(body);
+}
+
+const topOff = (res) => res.status(404).json({ error: 'the top feed is off (TOP_ENABLED=off)' });
+
+// GET /api/top?sport=<id>&league=<id>&country=<id>&odds=0|1&order=rank|kickoff&limit=&offset=   -> the top feed (top.js):
+// { updatedAt, stale, next, reset, total, offset, more, removed, matches }, the matches in league rank order (or
+// by kickoff), each { id, sportId, sport, leagueId, league, countryId, country, homeId, home, awayId, away, kickoff,
+// oddsAt, markets } - the main markets, main line only, as GET /api/odds gives them (null: not asked for yet; []: the
+// site has none); oddsAt: when the site last confirmed them. odds=0 leaves them out.
+// &since=<next of the previous answer>: only what changed since, in the order it changed - matches whose details or
+// prices changed, and the ids of the ones that left (`removed`: kicked off, or not chosen any more); `reset: true` means
+// start over: the answer then holds every match. Answered from memory, without an upstream call: an ETag (If-None-Match
+// -> 304 while nothing changed), gzip for readers that take it.
+app.get('/api/top', async (req, res) => {
+    if (!config.TOP_ENABLED) return topOff(res);
+    const [sportId, leagueId, countryId] = ['sport', 'league', 'country']
+        .map((name) => intParam(req.query[name], { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null }));
+    const since = intParam(req.query.since, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: null });
+    const limit = intParam(req.query.limit, { min: 1, max: MAX_MATCHES, fallback: Infinity });
+    const offset = intParam(req.query.offset, { min: 0, max: 1_000_000, fallback: 0 });
+    const odds = req.query.odds === undefined || req.query.odds === '' ? TOP_ODDS : flagParam(req.query.odds);
+    const order = req.query.order === undefined || req.query.order === '' ? 'rank' : ['rank', 'kickoff'].includes(req.query.order) ? req.query.order : null;
+    if ([sportId, leagueId, countryId, since, limit, offset].some(Number.isNaN) || odds === null || order === null || (since !== null && offset > 0)) {
+        return res.status(400).json({
+            error: `sport, league and country must be ids (football: 6046), since a whole number (next of the previous answer), limit 1-${MAX_MATCHES}, `
+                + 'offset 0 or more (not with since), odds 1 or 0, order rank or kickoff',
+        });
+    }
+    if (odds && !TOP_ODDS) return res.status(404).json({ error: 'the top feed keeps no odds (ODDS_ENABLED=off or TOP_ODDS_CALLS_PER_MIN=0): ask with odds=0' });
+    top.expire();
+    const stale = topStale();
+    // epoch: this run's - versions start over with each run, and an ETag from before a restart must not match.
+    const etag = `W/"top-${top.epoch}.${top.version}-${stale ? 1 : 0}-${createHash('sha1').update(req.originalUrl).digest('base64url').slice(0, 12)}"`;
+    res.set('ETag', etag);
+    if (req.fresh) return res.status(304).end(); // If-None-Match: nothing changed since that read
+    try {
+        const page = top.read({ since, sportId, leagueId, countryId, odds, order, limit, offset });
+        const head = {
+            updatedAt: iso(top.updatedAt), stale, next: page.next, reset: page.reset, total: page.total,
+            offset: page.offset, more: page.more, removed: page.removed,
+        };
+        const full = since === null && sportId === null && leagueId === null && countryId === null && offset === 0 && limit === Infinity;
+        await sendJsonText(req, res, `${JSON.stringify(head).slice(0, -1)},"matches":${page.json}}`, { etag, keep: full });
+    } catch (err) {
+        sendError(res, err);
+    }
+});
+
+// GET /api/top/leagues?all=1   -> how the top feed ranked the leagues (top.js): { updatedAt, listsAt, stale, maxMatches, matches,
+// weights, total, leagues: [{ rank, id, name, sportId, sport, countryId, country, tier, reason, score, parts, sequences,
+// depth, bets, matches, selected, complete, nextKickoff }] } - the leagues in the feed, best first. all=1 adds the
+// leagues that did not fit, then the ones the settings leave out (rank null, excludedBy: TOP_EXCLUDE_LEAGUES / TOP_SPORTS).
+app.get('/api/top/leagues', (req, res) => {
+    if (!config.TOP_ENABLED) return topOff(res);
+    const all = flagParam(req.query.all);
+    if (all === null) return res.status(400).json({ error: 'all must be 1 or 0' });
+    top.expire();
+    const leagues = all ? [...top.leagues, ...top.excluded] : top.leagues.filter((l) => l.selected > 0);
+    res.json({
+        updatedAt: iso(top.selectedAt), listsAt: iso(top.listAt), stale: topStale(), maxMatches: config.TOP_MATCHES, matches: top.entries.size, weights: WEIGHTS,
+        total: leagues.length, leagues,
+    });
+});
+
 // Legacy: GET /fetch?url=https://www.meribets.com/sport/digitain  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
 app.get('/fetch', async (req, res) => {
     const targetUrl = req.query.url;
@@ -2503,6 +2804,7 @@ server = app.listen(PORT, HOST, async (err) => {
     if (config.MATCHES_ENABLED) log('  GET /api/leagues?sport=6046   (leagues with upcoming matches; &all=1 every league the site knows)');
     if (config.ODDS_ENABLED) log('  GET /api/odds?ids=<id>,<id>   /api/odds/<id>   (main odds of matches, every market of one)');
     if (config.RESULTS_ENABLED) log('  GET /api/results?since=0   (finished matches)');
+    if (config.TOP_ENABLED) log(`  GET /api/top   /api/top/leagues   (the best leagues' upcoming matches${TOP_ODDS ? ', with their main odds' : ''}, and how they were ranked)`);
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);
@@ -2535,6 +2837,15 @@ server = app.listen(PORT, HOST, async (err) => {
             ? `[results] the site's match and name lists are read every ${config.RESULTS_REFRESH_MS / 60_000} min (RESULTS_REFRESH_MINUTES), so that results get their names`
             : '[results] RESULTS_REFRESH_MINUTES=0: results get the names of the lists the session pages and /api/matches load, only');
     }
+    if (config.TOP_ENABLED) {
+        log(`[top] up to ${config.TOP_MATCHES} matches of the best leagues, kicking off within ${config.TOP_DAYS_MS / 86_400_000} days, chosen again every `
+            + `${config.TOP_REFRESH_MS / 60_000} min (TOP_REFRESH_MINUTES)${config.TOP_LEAGUES.length ? `, leagues ${config.TOP_LEAGUES.join(', ')} first` : ''}; `
+            + `kept in ${relative(config.TOP_FILE)}${topOnDisk ? ` (${topOnDisk.matches} matches read back, saved ${topOnDisk.savedAt})` : ''}`);
+        log(TOP_ODDS
+            ? `[top] their main odds: at most ${config.TOP_ODDS_CALLS_PER_MIN} price calls a minute (TOP_ODDS_CALLS_PER_MIN), ten matches a call, `
+                + `each match again after ${[2, 5, 15, 30, 60].map((min) => min * config.TOP_ODDS_AGE_SCALE).join('/')} min (an hour / 6 hours / a day / 3 days / later before kickoff)`
+            : `[top] without odds (${config.ODDS_ENABLED ? 'TOP_ODDS_CALLS_PER_MIN=0' : 'ODDS_ENABLED=off'})`);
+    }
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;
     const first = primaryRoute();
@@ -2543,11 +2854,17 @@ server = app.listen(PORT, HOST, async (err) => {
     startWatchdog();
     startFeed();
     startResultsRefresher();
+    startTopRefresher();
+    startTopOdds();
     cookieTimer = setInterval(() => saveCookies('periodic save').catch(() => {}), config.COOKIE_SAVE_INTERVAL_MS);
     cookieTimer.unref();
     if (config.RESULTS_ENABLED) {
         resultsTimer = setInterval(saveResults, RESULTS_SAVE_MS);
         resultsTimer.unref();
+    }
+    if (config.TOP_ENABLED) {
+        topSaveTimer = setInterval(saveTop, 60_000);
+        topSaveTimer.unref();
     }
 });
 
@@ -2566,9 +2883,13 @@ async function shutdown(reason, code = 0) {
     clearTimeout(watchdogTimer);
     clearTimeout(feedTimer);
     clearTimeout(refreshTimer);
+    clearTimeout(topTimer);
+    clearTimeout(topOddsTimer);
     clearInterval(cookieTimer);
     clearInterval(resultsTimer);
+    clearInterval(topSaveTimer);
     if (config.RESULTS_ENABLED) saveResults();
+    saveTop({ force: true });
     server?.close();
     if (pool.everWarm) {
         await withTimeout(saveCookies('shutdown'), 5_000, 'timed out').catch((e) => logError('[cookies] save on shutdown failed:', e.message));

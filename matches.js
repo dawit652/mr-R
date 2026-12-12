@@ -17,8 +17,13 @@
 //   /pc/AD018/1   { id: name }   country display names (empty on 12 Dec 2026)
 //   /pc/AD019/1   { id: name }   league display names, about 594 ("545": "La Liga")
 //   /pc/AD020/1   { id: name }   team display names, about 5704 (157 KB)
+//   /pc/AD016     { id: { AA id, AB sport name, AC sequence, AD pre-match, AE live } }, about 246
 //   /pc/AD023     { id: { AA id, AB country name, AC sequence, AD flag class } }, about 301 ("971": World, "wd")
 //   /pc/AD024     [{ AA league id, AB league name, AC sequence }], about 11364 with duplicates; no sport, no country
+//
+// A sequence (Sequence_No) is the operator's own order, which the site's pages sort by - sports, then countries, then
+// leagues; 1000 is "none" (12 Dec 2026: World 1, Europe 1, Austria 7, Belgium 10, most others 1000). The page reads
+// /pc/AD024 into a table by league id, so of a league listed twice the later entry counts.
 //
 // How the site names things: translate("L" + leagueId, { Default: event.AT }) - a league's AD019 name, else the event's
 // own; a team's AD020 name, else AQ/AR; a country's AD018 name, else AD023's AB. It reloads league names hourly and
@@ -34,6 +39,9 @@ export const LEAGUE_NAMES_PATH = '/pc/AD019/1';
 export const TEAM_NAMES_PATH = '/pc/AD020/1';
 export const COUNTRIES_PATH = '/pc/AD023';
 export const LEAGUES_PATH = '/pc/AD024';
+export const SPORTS_LIST_PATH = '/pc/AD016';
+/** The operator's "no place in its order" (the site's pages read a missing sequence as this too). */
+export const NO_SEQUENCE = 1000;
 export const EVENT_PREMATCH = 1;
 export const EVENT_FINISHED = 3;
 
@@ -52,7 +60,7 @@ export function listEvent(e) {
     return {
         id, sportId: int(e.AB), leagueId: int(e.AC), countryId: int(e.AD), state: int(e.AE),
         homeId: int(e.AF), awayId: int(e.AG), home: text(e.AQ), away: text(e.AR), league: text(e.AT),
-        kickoffMs: Number.isFinite(kickoff) && kickoff > 0 ? kickoff : null,
+        kickoffMs: Number.isFinite(kickoff) && kickoff > 0 ? kickoff : null, markets: int(e.AH), bets: int(e.AL),
     };
 }
 
@@ -117,16 +125,30 @@ export function countriesOf(ad023, ad018) {
 
 /**
  * Every league the site knows, from /pc/AD024 ([{ AA league id, AB name, AC sequence }], each league there once or
- * more): league id -> { id, name, sequence }, each league once - its first entry with a name.
+ * more): league id -> { id, name, sequence }, each league once. As the site's page reads it, a later entry of a league
+ * counts over an earlier one (an entry without a name keeps the name before it); a sequence that is missing or 0 is
+ * NO_SEQUENCE, as the page reads it.
  */
 export function leagueCatalogue(ad024) {
     const leagues = new Map();
     for (const l of recordsOf(ad024)) {
         const id = int(l.AA);
-        if (id === null || leagues.has(id) || !text(l.AB)) continue;
-        leagues.set(id, { id, name: text(l.AB), sequence: int(l.AC) });
+        if (id === null) continue;
+        const name = text(l.AB) ?? leagues.get(id)?.name ?? null;
+        if (name === null) continue;
+        leagues.set(id, { id, name, sequence: int(l.AC) || NO_SEQUENCE });
     }
     return leagues;
+}
+
+/** Id -> the operator's sequence, from a list of { AA id, AC sequence } (/pc/AD016 sports, /pc/AD023 countries). */
+export function sequencesOf(body) {
+    const sequences = new Map();
+    for (const r of recordsOf(body)) {
+        const id = int(r.AA);
+        if (id !== null) sequences.set(id, int(r.AC) ?? NO_SEQUENCE);
+    }
+    return sequences;
 }
 
 /** The name the site shows for `id` (a display name of `names`), else `fallback`. */
@@ -146,8 +168,17 @@ export function namedEvent(e, names = {}) {
     };
 }
 
+/** A match as the API serves it (GET /api/matches, /api/top): ids, the site's display names, kickoff. */
+export function matchView(e, names = {}) {
+    const named = namedEvent(e, names);
+    return {
+        id: e.id, sportId: e.sportId, sport: named.sport, leagueId: e.leagueId, league: named.league, countryId: e.countryId,
+        country: named.country, homeId: e.homeId, home: named.home, awayId: e.awayId, away: named.away, kickoff: iso(e.kickoffMs),
+    };
+}
+
 /** The upcoming matches of a match list: not started (state 1, or none given), no outrights. */
-function upcomingEvents(body) {
+export function upcomingEvents(body) {
     const events = [];
     for (const raw of listEvents(body)) {
         const e = listEvent(raw);
@@ -224,12 +255,6 @@ export function upcomingMatches(body, {
         .filter((e) => (sportId === null || e.sportId === sportId) && (leagueId === null || e.leagueId === leagueId)
             && (countryId === null || e.countryId === countryId))
         .sort((a, b) => (a.kickoffMs ?? Infinity) - (b.kickoffMs ?? Infinity) || a.id - b.id); // NaN (both unknown) -> by id
-    const matches = chosen.slice(offset, offset + limit).map((e) => {
-        const named = namedEvent(e, known);
-        return {
-            id: e.id, sportId: e.sportId, sport: named.sport, leagueId: e.leagueId, league: named.league, countryId: e.countryId,
-            country: named.country, homeId: e.homeId, home: named.home, awayId: e.awayId, away: named.away, kickoff: iso(e.kickoffMs),
-        };
-    });
+    const matches = chosen.slice(offset, offset + limit).map((e) => matchView(e, known));
     return { total: chosen.length, offset, more: offset + matches.length < chosen.length, sports, matches };
 }
