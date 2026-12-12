@@ -74,8 +74,12 @@ Three settings in `proxy.env` say which site the proxy serves. Restart after cha
 | Setting | Default | What it is |
 |---|---|---|
 | `TARGET_ORIGIN` | `https://www.meribets.com` | The site: scheme and host, no path. `/fetch?url=` only accepts URLs on it. |
-| `TARGET_HOME_PATH` | `/sport/digitain` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
-| `TARGET_API_BASE` | `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://api.example.com/v1`); endpoints can't leave it. |
+| `TARGET_HOME_PATH` | `/sport/pregame?view=3` (meribets), else `/` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
+| `TARGET_API_BASE` | `https://api.meribets.com` (meribets), else `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://api.example.com/v1`); endpoints can't leave it. |
+
+The meribets defaults - these two, `TARGET_THEN_PATHS=/sport/live` and `RESULTS_ENABLED=on` - apply
+only while `TARGET_ORIGIN` is `https://www.meribets.com`; another site starts from `/`, stays there,
+calls its own origin and collects no results unless they are set.
 
 When the target changes, comment out the previous site's `CACHE_SPORTS_PREFIX` in `proxy.env` until
 step 3 below: a prefix that belonged to the old site could match an unrelated path on the new one.
@@ -124,24 +128,66 @@ without a rule are never cached; rules for more endpoints go in `CACHE_RULES` in
 
 ### www.meribets.com (current target)
 
-Not mapped yet (12 Dec 2026) - start with step 1. Until then sessions load
-`https://www.meribets.com/sport/digitain` and `/api/fetch` calls endpoints on `https://www.meribets.com`.
+Mapped 12 Dec 2026. meribets runs its own sportsbook (an Angular app, "Sport 1"; `/sport/digitain`
+is a second, Digitain one): sessions load its pre-match page `/sport/pregame?view=3`, then move on to
+`/sport/live` by the page's own link - loaded directly, that address shows no sportsbook. All its data
+comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
 
-`/sport/digitain` suggests the sportsbook is Digitain's, which is often embedded as an iframe from
-another host. If discovery shows that:
-
-- **Match data listed as "not under TARGET_API_BASE"** (another host): set `TARGET_API_BASE` to it and
-  try step 2. `/api/fetch` makes the call from the session page on `www.meribets.com`, so it only works
-  if that host accepts cross-origin calls from there (CORS).
-- **That fails, or the data comes over a socket inside the iframe:** discovery lists an iframe's
-  XHR/fetch calls, but its socket list and `GET /api/ws/messages` don't see sockets inside an iframe from
-  another site. Point the session at the iframe's own page instead - `TARGET_ORIGIN` and
-  `TARGET_HOME_PATH` from its `src` (Chrome DevTools, Elements) - and run discovery again: its calls and
-  sockets are then the page's own. `/fetch?url=` then only accepts URLs on that host.
+- **GET, through `/api/fetch`:** `/pc/AD009/0` every pre-match match (`/pc/AD009/6046` football only),
+  and the names: `/pc/AD017/1` sports, `/pc/AD019/1` leagues, `/pc/AD020/1` teams, `/pc/AD021/1`
+  markets, `/lc/AD022/1` outcomes (`1` is English).
+- **POST only - `/api/fetch` can't make them:** `/lc/AD009` the live matches, `/pc/AD028` and
+  `/lc/AD028` the main prices of the matches asked for, `/pc/AD029` and `/lc/AD029` all of a match's
+  markets. Their bodies are form data encrypted with AES-128-CBC (key and IV served by
+  `/dc/font/circlesvg`); their answers are plain JSON.
+- **The socket** `wss://api.meribets.com/ws` (SignalR, after `POST /ws/negotiate`):
+  `ReceiveEventUpdates` (score, clock and state of every live match), `ReceiveMainOdds` (live price
+  changes of the markets the page subscribed to; base64 gzip text inside the JSON), and
+  `ReceiveEventMarketCount`. `GET /api/ws/messages` serves its frames as `text`: JSON records, each
+  ending in the character 0x1E.
+- Field names are two-letter codes. Matches: `AA` id, `AB` sport, `AC` league, `AE` state (1 pre-match,
+  2 live, 3 finished), `AI` kickoff (ms), `AQ`/`AR` home/away, `AT` league name. Prices: `AA` match,
+  `AQ` market, `AT` outcome, `AE` line, `AG` price (0 with `AC` false: suspended).
+- **No results anywhere** - no page, no API call: `GET /api/results` (below) collects them.
 
 Once it runs, watch `GET /health` for a while: sessions rebuilt every few minutes with
 `session.websocket.stale` mean the site's sockets stay quiet longer than `WS_STALE_SEC` (120) - raise
 it, or set 0.
+
+### Finished matches: GET /api/results
+
+meribets publishes no results, but a match that ends comes over the session page's socket once or
+twice with its final score (`ReceiveEventUpdates`, state 3, period `FT`) - then never again: 21 ended
+in five minutes of `/sport/live` on 12 Dec 2026. The proxy keeps each one as it comes, with the names
+from the match lists the page itself loads, for `RESULTS_KEEP_HOURS` (48, from kickoff) in
+`RESULTS_FILE` (`.proxy-state/results.json`), so a restart loses none already seen. Matches that end
+while no session page is up - during a restart or a rebuild - are missed.
+
+```bash
+curl -s "127.0.0.1:8080/api/results"                     # every result kept, oldest first
+curl -s "127.0.0.1:8080/api/results?since=57&sport=6046"  # football results that came or changed after #57
+```
+
+```json
+{ "next": 61, "reset": false, "more": false, "lastUpdateAt": "2026-12-12T17:02:11.000Z",
+  "results": [ { "id": 31878897, "sportId": 6046, "sport": "Football", "leagueId": 1913, "league": "Serie C",
+                 "countryId": 97117, "home": "Foggia", "away": "Team Altamura", "kickoff": "2026-12-12T16:00:00.000Z",
+                 "score": "3:3", "detail": "3:3 (1H 2:2, 2H 1:1, PEN 0:0)", "periods": { "1H": "2:2", "2H": "1:1", "PEN": "0:0" },
+                 "period": "FT", "finishedAt": "2026-12-12T17:55:40.000Z", "corrections": 0, "messages": 2,
+                 "seq": 61, "updatedAt": "2026-12-12T17:55:40.000Z" } ] }
+```
+
+- Poll with the answer's `next` as `since=`. A result comes again (same `id`, newer `seq`) when it
+  gets the names it was missing (`home: null` until the page loads a list with the match) and when the
+  site sends another final score: `corrections` counts those. `reset: true`: the proxy's results file
+  was lost, and all it keeps follow - start over from them.
+- `score` and `detail` are the site's own words. Its period labels vary by sport (`1H`/`2H`, `1S`..`5S`,
+  `1Q`..); in football `PEN` appeared as `PEN 0:0` on matches without a shootout and once as `PEN 2:0`
+  where the halves add up to the score - whether `score` ever includes extra time or a shootout is not
+  known yet: check a few against another source before settling on it alone.
+- `sport=` filters by sport id (football 6046); `limit=` 1-5000 (default 500). Reading makes no
+  upstream call. `GET /health` shows the counts under `results` (`lastUpdateAt`: the last live update
+  the socket brought - old means the page sees no matches).
 
 ### Data over a WebSocket: GET /api/ws/messages
 
@@ -186,7 +232,8 @@ curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what 
 - Besides the sports feed's own snapshots (below), only what the session page subscribes to is recorded:
   to capture another page's data, point `TARGET_HOME_PATH` at that page, or list it in `TARGET_THEN_PATHS`
   (comma-separated): after the home page the session moves on to each one inside the site, as a visitor
-  does (the page's own link, else the app's router), waits `TARGET_THEN_WAIT_SEC` (8) on each and stays
+  does (the page's own link - waited for up to 30 s - else the app's router, with a warning in the log), waits
+  `TARGET_THEN_WAIT_SEC` (8) on each and stays
   on the last; every page's subscription is recorded. Some pages subscribe only when reached this way
   (pissbett1's `/en/sport/pre-match/upcoming`, by its link on `/en/sport/pre-match`). pissbett1 (11 Dec
   2026): `PAGE_VIEWPORT=1366x768` (at Chrome's 800x600 the site's phone layout redirects these pages)
@@ -371,6 +418,7 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 |---|---|
 | `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
 | `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
+| `GET /api/results?since=<next>&sport=<id>` | Finished matches with their final scores, as the session pages saw them end ("Finished matches" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
 | `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, or no sports-feed snapshot for `FEED_STALE_MIN` - see `feed`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
 | `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |

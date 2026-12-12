@@ -69,6 +69,24 @@ export function decodeFrame({ opcode, payloadData } = {}) {
     return text === null ? { kind: 'binary', body: raw.toString('base64'), bytes: raw.length } : classify(text);
 }
 
+const RECORD_SEPARATOR = '\x1e';
+
+/**
+ * The JSON records of a SignalR text frame - each ends with the record separator 0x1E, and a frame may carry several
+ * (meribets: {"type":1,"target":"ReceiveEventUpdates",...}\x1e{"type":3,...}\x1e) - or [] for any other text.
+ */
+export function signalrRecords(text) {
+    if (typeof text !== 'string' || !text.endsWith(RECORD_SEPARATOR)) return [];
+    const records = [];
+    for (const part of text.split(RECORD_SEPARATOR)) {
+        if (!part) continue;
+        try {
+            records.push(JSON.parse(part));
+        } catch { /* not a record: the rest of the frame still counts */ }
+    }
+    return records;
+}
+
 /** One log entry as JSON text, built without re-parsing the message. */
 function entryJson(e) {
     const head = `{"seq":${e.seq},"at":"${new Date(e.at).toISOString()}","socket":${JSON.stringify(e.socket)}`;
@@ -129,16 +147,22 @@ export class SocketLog {
         s.messages++;
         s.bytes += frame.bytes;
         this.push({ socket: s.url, kind: frame.kind, body: frame.body }, frame.bytes);
-        if (frame.kind !== 'json' || !this.listeners.size) return;
+        if (!this.listeners.size) return;
+        const values = frame.kind === 'json' ? [frame.value] : frame.kind === 'text' ? signalrRecords(frame.body) : [];
         const info = { id, socket: s.url, address: s.address, bytes: frame.bytes };
-        for (const listener of [...this.listeners]) {
-            try {
-                listener(frame.value, info);
-            } catch { /* a listener's trouble is its own; the log goes on */ }
+        for (const value of values) {
+            for (const listener of [...this.listeners]) {
+                try {
+                    listener(value, info);
+                } catch { /* a listener's trouble is its own; the log goes on */ }
+            }
         }
     }
 
-    /** Calls fn(value, { id, socket, address, bytes }) with every JSON message from now on. Returns the unsubscribe. */
+    /**
+     * Calls fn(value, { id, socket, address, bytes }) with every JSON message from now on - each record of a SignalR
+     * frame on its own (signalrRecords). Returns the unsubscribe.
+     */
     listen(fn) {
         this.listeners.add(fn);
         return () => this.listeners.delete(fn);

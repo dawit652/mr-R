@@ -19,9 +19,13 @@ test('defaults match the documented values', () => {
     assert.equal(c.BLOCK_WARN_WINDOW_MS, 5 * 60_000);
     assert.equal(c.COOKIE_SAVE_INTERVAL_MS, 10 * 60_000);
     assert.equal(c.TARGET_ORIGIN, 'https://www.meribets.com');
-    assert.equal(c.TARGET_HOME_PATH, '/sport/digitain');
-    assert.equal(c.TARGET_HOME_URL, 'https://www.meribets.com/sport/digitain');
-    assert.equal(c.TARGET_API_BASE, 'https://www.meribets.com');
+    assert.equal(c.TARGET_HOME_PATH, '/sport/pregame?view=3');
+    assert.equal(c.TARGET_HOME_URL, 'https://www.meribets.com/sport/pregame?view=3');
+    assert.deepEqual(c.TARGET_THEN_PATHS, ['/sport/live']);
+    assert.equal(c.TARGET_API_BASE, 'https://api.meribets.com');
+    assert.equal(c.RESULTS_ENABLED, true);
+    assert.equal(c.RESULTS_KEEP_MS, 48 * 3_600_000);
+    assert.equal(c.RESULTS_FILE, path.join(ROOT, '.proxy-state', 'results.json'));
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
     assert.equal(c.WS_BUFFER_BYTES, 20 * 1024 * 1024);
     assert.equal(c.WS_STALE_MS, 120_000);
@@ -67,6 +71,22 @@ test('target settings: the API base follows TARGET_ORIGIN; the home URL joins or
     assert.equal(c.TARGET_ORIGIN, 'http://127.0.0.1:9911');
     assert.equal(c.TARGET_HOME_URL, 'http://127.0.0.1:9911/sports?lang=en');
     assert.equal(c.TARGET_API_BASE, 'http://127.0.0.1:9911');
+});
+
+test("meribets' pages, API host and results are the defaults only while TARGET_ORIGIN is meribets", () => {
+    const other = loadConfig({ TARGET_ORIGIN: 'https://pissbett1.com' });
+    assert.equal(other.TARGET_HOME_URL, 'https://pissbett1.com/');
+    assert.deepEqual(other.TARGET_THEN_PATHS, []);
+    assert.equal(other.TARGET_API_BASE, 'https://pissbett1.com');
+    assert.equal(other.RESULTS_ENABLED, false);
+    assert.equal(loadConfig({ TARGET_ORIGIN: 'https://pissbett1.com', RESULTS_ENABLED: 'on' }).RESULTS_ENABLED, true);
+    const set = loadConfig({ TARGET_THEN_PATHS: '/sport/upcoming', RESULTS_ENABLED: 'off', RESULTS_KEEP_HOURS: '6', RESULTS_FILE: 'x/r.json' });
+    assert.deepEqual(set.TARGET_THEN_PATHS, ['/sport/upcoming']);
+    assert.deepEqual(loadConfig({ TARGET_THEN_PATHS: 'off' }).TARGET_THEN_PATHS, []);
+    assert.equal(set.RESULTS_ENABLED, false);
+    assert.equal(set.RESULTS_KEEP_MS, 6 * 3_600_000);
+    assert.equal(set.RESULTS_FILE, path.join(ROOT, 'x', 'r.json'));
+    assert.throws(() => loadConfig({ RESULTS_KEEP_HOURS: '0' }), /RESULTS_KEEP_HOURS=0 is invalid/);
 });
 
 test('target settings that would point somewhere unintended are rejected', () => {

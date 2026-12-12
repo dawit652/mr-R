@@ -15,6 +15,8 @@ import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js'
 import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
+import { ResultsBook, resultsSourceOf } from './results.js';
+import zlibDebug from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
 
@@ -116,6 +118,8 @@ const cookieStore = new CookieStore({
 });
 const cookiesOnDisk = cookieStore.load();
 const feed = new FeedState({ refreshMs: config.FEED_REFRESH_MS, timeoutMs: config.FEED_TIMEOUT_MS, staleMs: config.FEED_STALE_MS });
+const results = new ResultsBook({ keepMs: config.RESULTS_KEEP_MS, file: config.RESULTS_ENABLED ? config.RESULTS_FILE : null, logger });
+const resultsOnDisk = results.load();
 
 // ---------------------------------------------------------------------------
 // State
@@ -139,6 +143,8 @@ const routes = new Map(); // "direct" / "proxy:host:port" -> route
 let server = null;
 let watchdogTimer = null;
 let cookieTimer = null;
+const RESULTS_SAVE_MS = 30_000;
+let resultsTimer = null;
 let feedTimer = null;
 let orphanSweep = Promise.resolve(); // browsers launch only after leftover Chrome processes are gone
 
@@ -460,6 +466,24 @@ function watchApiTraffic(page) {
             at: new Date().toISOString(),
         });
         if (pool.observed.size > MAX_OBSERVED) pool.observed.delete(pool.observed.keys().next().value);
+        takeForResults(res);
+    });
+}
+
+/** The page's own match lists and sport names, for the results' names (results.js) - read from its answers, never asked. */
+function takeForResults(res) {
+    if (!config.RESULTS_ENABLED || !res.ok() || !underApiBase(res.url())) return;
+    const pathname = endpointPathUnder(new URL(res.url()), TARGET_API_BASE);
+    if (!pathname || !resultsSourceOf(pathname)) return;
+    if (process.env.DEBUG_RESULTS) log(`[results] reading ${res.request().method()} ${pathname}`);
+    res.text().then((body) => {
+        const took = results.takeApi(pathname, JSON.parse(body));
+        if (process.env.DEBUG_RESULTS) log(`[results] ${pathname}: ${body.length} bytes, taken ${took}, ${results.events.size} events`);
+    }).catch((err) => {
+        // The page moved on before its answer was read (it happens on navigations): the next list brings the same events.
+        if (process.env.DEBUG_RESULTS || !/No resource with given identifier|Target closed|Session closed|detached/i.test(err.message)) {
+            logEvery(10 * 60_000, 'results-list', logWarn, `[results] could not read ${pathname}: ${err.message}`);
+        }
     });
 }
 
@@ -571,6 +595,17 @@ async function createSession(route, browser) {
         feed: null, // the sports feed on this page (watchFeed)
     };
     watchFeed(session); // before the page loads: the site's menu is the first thing its socket receives
+    if (config.RESULTS_ENABLED) session.socketLog.listen((value) => {
+        if (process.env.DEBUG_RESULTS && value?.target === 'ReceiveEventUpdates') {
+            try {
+                const c = value.arguments.at(-1) === true;
+                for (const u of (c ? JSON.parse(zlibDebug.gunzipSync(Buffer.from(value.arguments[0], 'base64'))) : value.arguments[0]) ?? []) {
+                    if (u.AI === 3 && !results.results.has(u.AA)) log(`[results] DEBUG finished ${u.AA} ${u.AF} known=${results.events.has(u.AA)} events=${results.events.size} c=${c}`);
+                }
+            } catch (e) { log('[results] DEBUG', e.message); }
+        }
+        results.takeSocket(value);
+    });
     try {
         if (route.proxy?.username) await page.authenticate({ username: route.proxy.username, password: route.proxy.password });
         await page.setUserAgent(pool.userAgent);
@@ -641,9 +676,18 @@ async function buildSession(route, browser) {
 // so the single-page app keeps its socket and subscribes to each page's data, which GET /api/ws/messages records like
 // the home page's. Some pages subscribe only when reached this way, not when loaded directly. The page stays on the
 // last one. A step that fails is logged and skipped; it never fails the session.
+const THEN_LINK_WAIT_MS = 30_000; // how long a then-path's link may take to appear (the wait ends when it does)
+
 async function visitThenPaths(session) {
     for (const path of config.TARGET_THEN_PATHS) {
         try {
+            // An app may draw its links after the page settled: the router is the fallback, not the first try (meribets'
+            // router took /sport/live to /casino/slot, or to a live page without its sportsbook, while its own link took it
+            // to the live sportsbook, 12 Dec 2026). meribets draws it once the page has loaded - 8 to 15s, sometimes later.
+            await session.page.waitForFunction(
+                (p) => [...document.querySelectorAll('a[href]')].some((a) => a.getAttribute('href') === p),
+                { timeout: Math.max(THEN_LINK_WAIT_MS, config.TARGET_THEN_WAIT_MS), polling: 250 }, path,
+            ).catch(() => {});
             const how = await withTimeout(session.page.evaluate((p) => {
                 const link = [...document.querySelectorAll('a[href]')].find((a) => a.getAttribute('href') === p);
                 if (link) {
@@ -656,7 +700,9 @@ async function visitThenPaths(session) {
             }, path), PROBE_TIMEOUT_MS, 'page did not answer');
             await sleep(config.TARGET_THEN_WAIT_MS);
             const at = await session.page.evaluate(() => location.pathname).catch(() => '?');
-            log(`[session] #${session.id} moved on to ${path} by ${how}${at === path ? '' : ` - but the page is at ${at}`}`);
+            (how === 'its link' && at === path ? log : logWarn)(`[session] #${session.id} moved on to ${path} by ${how}`
+                + `${at === path ? '' : ` - but the page is at ${at}`}${how === 'its link' ? ''
+                    : ` (no link to it after ${Math.max(THEN_LINK_WAIT_MS, config.TARGET_THEN_WAIT_MS) / 1000}s: the app may not show what its link would)`}`);
         } catch (err) {
             logWarn(`[session] #${session.id} could not move on to ${path}: ${err.message}`);
         }
@@ -1619,6 +1665,7 @@ app.get('/health', (req, res) => {
             websocket: s ? { ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now) } : null,
         },
         feed: { ...feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }), pageSpeaksIt: s ? feedReady(s) : null },
+        results: results.snapshot({ enabled: config.RESULTS_ENABLED }),
         upstream: {
             circuit: breaker.state,
             failuresInARow: breaker.failures,
@@ -1846,6 +1893,21 @@ app.get('/api/ws/messages', async (req, res) => {
         + `"oldest":${page.oldest},"next":${page.next},"gap":${page.gap},"more":${page.more},"messages":${page.json}}`);
 });
 
+// GET /api/results?since=<next>&sport=<id>   -> finished matches the session pages saw end (results.js), oldest change
+// first: { next, reset, more, results }. Pass `next` back as `since` for what changed since; a result comes again when
+// it gets names it was missing or the site corrects its score. Reads what was collected - no upstream call.
+app.get('/api/results', (req, res) => {
+    const since = intParam(req.query.since, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+    const limit = intParam(req.query.limit, { min: 1, max: 5000, fallback: 500 });
+    const sportId = intParam(req.query.sport, { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null });
+    if ([since, limit, sportId].some(Number.isNaN)) {
+        return res.status(400).json({ error: 'since must be a whole number (next of the previous answer), sport a sport id (football: 6046), limit 1-5000' });
+    }
+    if (!config.RESULTS_ENABLED) return res.status(404).json({ error: 'results are off (RESULTS_ENABLED=off)' });
+    const page = results.read({ since, limit, sportId });
+    res.json({ ...page, lastUpdateAt: iso(results.lastUpdateAt) });
+});
+
 // Legacy: GET /fetch?url=https://www.meribets.com/sport/digitain  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
 app.get('/fetch', async (req, res) => {
     const targetUrl = req.query.url;
@@ -1908,6 +1970,7 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[target] sessions load ${TARGET_HOME_URL}; /api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
     log("  GET /api/ws/messages?since=0   (what the session page's WebSockets receive)");
+    if (config.RESULTS_ENABLED) log('  GET /api/results?since=0   (finished matches)');
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);
@@ -1931,6 +1994,10 @@ server = app.listen(PORT, HOST, async (err) => {
     } else {
         log('[feed] off (FEED_SPORTS=off): only what the session page asks for itself is recorded');
     }
+    if (config.RESULTS_ENABLED) {
+        log(`[results] finished matches from the session page's socket, kept ${config.RESULTS_KEEP_MS / 3_600_000}h in `
+            + `${relative(config.RESULTS_FILE)}${resultsOnDisk ? ` (${resultsOnDisk.results} read back)` : ''}: GET /api/results?since=0`);
+    }
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;
     const first = primaryRoute();
@@ -1940,7 +2007,19 @@ server = app.listen(PORT, HOST, async (err) => {
     startFeed();
     cookieTimer = setInterval(() => saveCookies('periodic save').catch(() => {}), config.COOKIE_SAVE_INTERVAL_MS);
     cookieTimer.unref();
+    if (config.RESULTS_ENABLED) {
+        resultsTimer = setInterval(saveResults, RESULTS_SAVE_MS);
+        resultsTimer.unref();
+    }
 });
+
+function saveResults() {
+    try {
+        results.save();
+    } catch (err) {
+        logEvery(10 * 60_000, 'results-save', logError, `[results] could not save ${relative(config.RESULTS_FILE)}: ${err.message}`);
+    }
+}
 
 async function shutdown(reason, code = 0) {
     if (pool.shuttingDown) return;
@@ -1949,6 +2028,8 @@ async function shutdown(reason, code = 0) {
     clearTimeout(watchdogTimer);
     clearTimeout(feedTimer);
     clearInterval(cookieTimer);
+    clearInterval(resultsTimer);
+    if (config.RESULTS_ENABLED) saveResults();
     server?.close();
     if (pool.everWarm) {
         await withTimeout(saveCookies('shutdown'), 5_000, 'timed out').catch((e) => logError('[cookies] save on shutdown failed:', e.message));

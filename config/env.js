@@ -100,23 +100,28 @@ export function loadConfig(env = process.env) {
             + '(the page path goes in TARGET_HOME_PATH)');
     }
     const TARGET_ORIGIN = origin.origin;
-    const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? '/sport/digitain';
+    // meribets' own sportsbook (12 Dec 2026): its pre-match page, then its live page - reached by the page's own link, as
+    // loading /sport/live directly shows no sportsbook - and its API on api.meribets.com. Another TARGET_ORIGIN starts
+    // from its home page, stays there and calls its own origin unless these are set.
+    const MERIBETS = TARGET_ORIGIN === 'https://www.meribets.com';
+    const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? (MERIBETS ? '/sport/pregame?view=3' : '/');
     const homeUrl = /^\/(?!\/)[^\s\\]*$/.test(TARGET_HOME_PATH) ? new URL(TARGET_HOME_PATH, TARGET_ORIGIN) : null;
     if (homeUrl?.origin !== TARGET_ORIGIN) {
-        throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /sport/digitain`);
+        throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /sport/pregame?view=3`);
     }
     const viewport = (raw('PAGE_VIEWPORT') ?? '').match(/^(\d{3,4})x(\d{3,4})$/);
     if (raw('PAGE_VIEWPORT') && !viewport) {
         throw new ConfigError(`PAGE_VIEWPORT=${raw('PAGE_VIEWPORT')} is invalid: expected WIDTHxHEIGHT, e.g. 1366x768`);
     }
-    const TARGET_THEN_PATHS = (raw('TARGET_THEN_PATHS') ?? '').split(',').map((p) => p.trim()).filter(Boolean);
+    const thenPaths = raw('TARGET_THEN_PATHS') ?? (MERIBETS ? '/sport/live' : '');
+    const TARGET_THEN_PATHS = /^(off|none)$/i.test(thenPaths) ? [] : thenPaths.split(',').map((p) => p.trim()).filter(Boolean);
     for (const p of TARGET_THEN_PATHS) {
         if (!/^\/(?!\/)[^\s\\]*$/.test(p) || new URL(p, TARGET_ORIGIN).origin !== TARGET_ORIGIN) {
             throw new ConfigError(`TARGET_THEN_PATHS has an invalid path "${p}": expected paths starting with a single "/", `
                 + 'separated by commas, e.g. /first/page,/second/page');
         }
     }
-    const apiBase = httpUrl('TARGET_API_BASE', TARGET_ORIGIN);
+    const apiBase = httpUrl('TARGET_API_BASE', MERIBETS ? 'https://api.meribets.com' : TARGET_ORIGIN);
     if (apiBase.search || apiBase.hash || apiBase.username || apiBase.password) {
         throw new ConfigError(`TARGET_API_BASE=${raw('TARGET_API_BASE')} is invalid: expected scheme, host and optionally a path `
             + '(e.g. https://api.example.com/v1), without a ?query, #fragment or credentials');
@@ -217,6 +222,11 @@ export function loadConfig(env = process.env) {
         // No snapshot for this long (at least two refresh periods) while the site speaks the protocol: degraded (0 = never)
         FEED_STALE_MS: number('FEED_STALE_MIN', 10, { min: 0 }) * 60_000,
         FEED_SOCKET_URL: FEED_SOCKET_URL?.href ?? null, // null: the address of the session page's own socket
+        // Finished matches from the session page's socket (results.js, GET /api/results): meribets' protocol, so on by
+        // default only for meribets
+        RESULTS_ENABLED: flag('RESULTS_ENABLED', MERIBETS),
+        RESULTS_KEEP_MS: number('RESULTS_KEEP_HOURS', 48, { min: 1, max: 24 * 30 }) * 3_600_000,
+        RESULTS_FILE: raw('RESULTS_FILE') ? file('RESULTS_FILE') : path.join(STATE_DIR, 'results.json'),
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),
