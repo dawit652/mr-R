@@ -826,7 +826,7 @@ down. pissbett1 had refused nothing by then; these defaults keep a spell from tu
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
 node test.js --mock     # everything against a fake meribets.com on 127.0.0.1:9911, no live network calls
-                        # (~6 min; also ports 18300-18332 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+                        # (~4 min; also ports 18300-18332 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
 node test.js --mock --only topfeed   # only the mock scenarios whose name contains "topfeed" (or feed, websocket, upcoming, leagues, odds, backoff...)
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
