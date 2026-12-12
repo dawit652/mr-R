@@ -20,8 +20,17 @@ const SETTINGS = [
     'UPSTREAM_RPS', 'UPSTREAM_BURST', 'PROXY_ENV_FILE', 'SUPERVISOR_CHECK_MS', 'SUPERVISOR_GRACE_MS',
 ];
 
+// The shell's own proxy (http_proxy, HTTPS_PROXY, ALL_PROXY, NO_PROXY in any case) neither: Chrome on Linux follows it,
+// and test instances only talk to the mock servers on this machine. Chrome sends a ws:// socket through the HTTPS
+// proxy, so where only https_proxy is set (a sandbox's egress proxy, say) the page loads directly but its socket goes
+// to that proxy, which refuses meribets.test with 403 - read as the site refusing, and every route backs off.
+const SHELL_PROXY = /^(https?|all|no)_proxy$/i;
+
 /** process.env without those settings, plus `extra`. */
-export const cleanEnv = (extra = {}) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !SETTINGS.includes(key))), ...extra });
+export const cleanEnv = (extra = {}) => ({
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !SETTINGS.includes(key) && !SHELL_PROXY.test(key))),
+    ...extra,
+});
 
 export function killTree(pid) {
     if (!pid) return;

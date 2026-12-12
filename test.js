@@ -777,7 +777,7 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     upstream.setProxyMode(1, 'ok');
     await c.post(`/health/proxies/${p2}/unbench`);
     const recovered = await c.api('/api/plain/?recovered=1');
-    check(recovered.status === 200 && recovered.proxy === p2, `after unbenching ${p2}: 200 via ${recovered.proxy}`);
+    check(recovered.status === 200 && recovered.proxy === p2, `after unbenching ${p2}: ${recovered.status} via ${recovered.proxy}${recovered.status === 200 ? '' : ` (${recovered.body?.error ?? ''})`}`);
 
     section('reload proxies.txt without a restart');
     fs.writeFileSync(proxyFile, `http://user:pass@${p2}\n`);
