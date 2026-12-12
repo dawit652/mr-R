@@ -16,7 +16,11 @@ import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 import { ResultsBook, resultsSourceOf } from './results.js';
-import { MATCH_LIST_PATH, SPORT_NAMES_PATH, sportNamesOf, upcomingMatches } from './matches.js';
+import { EVENT_PREMATCH, MATCH_LIST_PATH, SPORT_NAMES_PATH, listEvent, listEvents, sportNamesOf, upcomingMatches } from './matches.js';
+import {
+    ALL_ODDS_PATH, BATCH, FORM_TYPE, KEYS_PATH, LIVE_ALL_ODDS_PATH, LIVE_LIST_PATH, MAIN_ODDS_PATH, MARKET_NAMES_PATH,
+    decryptAnswer, eventMarkets, formEncode, marketNamesOf, oddsByEvent, parseKeys, requestBody,
+} from './odds.js';
 import zlibDebug from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
@@ -1139,20 +1143,27 @@ function breakerProbeAborted() {
     if (breaker.state === 'half-open') breaker.probeStartedAt = 0; // never reached upstream: let another call probe
 }
 
-/** fetch() run inside the session page, like the site's own front-end calls. */
-function fetchInPage(page, url, timeoutMs, first, tryOther) {
-    return page.evaluate(async (url, timeoutMs, first, tryOther) => {
+/**
+ * fetch() run inside the session page, like the site's own front-end calls: a GET, or what `request` says -
+ * { method, body, contentType } (a string body; odds.js makes the site's encrypted POSTs this way).
+ */
+function fetchInPage(page, url, timeoutMs, first, tryOther, request = null) {
+    return page.evaluate(async (url, timeoutMs, first, tryOther, request) => {
         const call = async (credentials) => {
+            const headers = { Accept: 'application/json, text/plain, */*' };
+            if (request?.contentType) headers['Content-Type'] = request.contentType;
             const r = await fetch(url, {
+                method: request?.method || 'GET',
+                body: request?.body ?? undefined,
                 credentials,
-                headers: { Accept: 'application/json, text/plain, */*' },
+                headers,
                 signal: AbortSignal.timeout(timeoutMs),
             });
-            // Retry-After / cf-mitigated read as empty from another origin unless its CORS exposes them.
+            // Retry-After / cf-mitigated / X-Type read as empty from another origin unless its CORS exposes them.
             const header = (name) => r.headers.get(name) || '';
             return {
                 status: r.status, contentType: header('content-type'), retryAfter: header('retry-after'), mitigated: header('cf-mitigated'),
-                text: await r.text(), credentials,
+                xType: header('x-type'), text: await r.text(), credentials,
             };
         };
         try {
@@ -1166,14 +1177,14 @@ function fetchInPage(page, url, timeoutMs, first, tryOther) {
                 return e2.name === 'TimeoutError' ? { timeout: true } : { error: `${e2.name}: ${e2.message}` };
             }
         }
-    }, url, timeoutMs, first, tryOther);
+    }, url, timeoutMs, first, tryOther, request && { method: request.method, body: request.body, contentType: request.contentType });
 }
 
-async function fetchInSession(session, url, budgetMs, credentials) {
+async function fetchInSession(session, url, budgetMs, credentials, request = null) {
     session.inflight++;
     try {
         return await withTimeout(
-            fetchInPage(session.page, url.href, budgetMs, credentials, !credentialsConfirmed),
+            fetchInPage(session.page, url.href, budgetMs, credentials, !credentialsConfirmed, request),
             budgetMs * 2 + 3_000, // the in-page fetch aborts itself; no answer by then means the page is hung
             'session page unresponsive',
         );
@@ -1241,7 +1252,7 @@ function otherRoute(current) {
  * answered by rebuilding the session (runUpstream), so it is not counted as a refusal - unless it comes back right
  * after that rebuild (`afterChallenge`).
  */
-async function attempt(route, url, left, credentials, endpointKey, track, { afterChallenge = false } = {}) {
+async function attempt(route, url, left, credentials, endpointKey, track, { afterChallenge = false, request = null } = {}) {
     await passBlockGate(left);
     const pace = async () => {
         try {
@@ -1256,13 +1267,13 @@ async function attempt(route, url, left, credentials, endpointKey, track, { afte
     const t0 = performance.now();
     let r;
     try {
-        r = await fetchInSession(session, url, Math.max(1000, left()), credentials);
+        r = await fetchInSession(session, url, Math.max(1000, left()), credentials, request);
     } catch (err) {
         if (!PAGE_GONE.test(err.message)) throw err;
         // The page reloaded, crashed or was replaced under this call: once more on the current session.
         session = await getSession(route);
         await pace();
-        r = await fetchInSession(session, url, Math.max(1000, left()), credentials);
+        r = await fetchInSession(session, url, Math.max(1000, left()), credentials, request);
     }
     const ms = Math.round(performance.now() - t0);
     telemetry.upstream(endpointKey, { status: r.status, error: r.error, timeout: r.timeout, ms });
@@ -1274,8 +1285,11 @@ async function attempt(route, url, left, credentials, endpointKey, track, { afte
     return r;
 }
 
-/** The raw upstream exchange, bounded by `deadline`. `reached` says whether a request actually went out. */
-async function runUpstream(url, deadline, endpointKey) {
+/**
+ * The raw upstream exchange, bounded by `deadline`. `reached` says whether a request actually went out. `request`: see
+ * fetchInPage; its `credentials`, when given, are used instead of the mode learned from the answers to GETs.
+ */
+async function runUpstream(url, deadline, endpointKey, request = null) {
     const left = () => deadline - Date.now();
     const track = { reached: false, via: null, route: null };
     const work = (async () => {
@@ -1292,14 +1306,15 @@ async function runUpstream(url, deadline, endpointKey) {
                 const switched = preferAnotherRoute ? otherRoute(route) : null;
                 if (switched) ({ route, via } = switched);
                 Object.assign(track, { route, via });
+                const mode = request?.credentials ?? credentials;
                 try {
-                    return await attempt(route, url, left, credentials, endpointKey, track, { afterChallenge });
+                    return await attempt(route, url, left, mode, endpointKey, track, { afterChallenge, request });
                 } catch (err) {
                     const next = err.routeFailure ? otherRoute(route) : null; // this proxy's session can't be built right now
                     if (!next) throw err;
                     ({ route, via } = next);
                     Object.assign(track, { route, via });
-                    return attempt(route, url, left, credentials, endpointKey, track, { afterChallenge });
+                    return attempt(route, url, left, mode, endpointKey, track, { afterChallenge, request });
                 }
             };
             let r = await call(preferredCredentials);
@@ -1337,9 +1352,10 @@ function answerDetails(r) {
 
 /**
  * One upstream API call, finished by `deadline`. Resolves to { status, body, etag, storedAt, credentials, via }
- * for a 2xx JSON response; throws HttpError otherwise. Feeds the circuit breaker.
+ * for a 2xx JSON response; throws HttpError otherwise. Feeds the circuit breaker. `request`: see runUpstream, plus
+ * `keys` (odds.js parseKeys) to decrypt an answer sent encrypted, and `text: true` to take an answer that is not JSON.
  */
-async function fetchApi(url, deadline, endpointKey) {
+async function fetchApi(url, deadline, endpointKey, request = null) {
     const gate = backoff.check();
     if (gate.paused) throw new UpstreamPausedError(gate); // don't even take a page slot during a pause
     const admit = breakerAdmit();
@@ -1350,7 +1366,7 @@ async function fetchApi(url, deadline, endpointKey) {
     let verdict = null; // 'ok' = upstream answered with JSON, 'fail' = it didn't, null = no verdict
     let failure = '';
     try {
-        const r = await runUpstream(url, deadline, endpointKey);
+        const r = await runUpstream(url, deadline, endpointKey, request);
         if (r.busy) throw new HttpError(503, 'proxy busy: too many requests waiting for a page', {}, retryAfter(1000));
         if (r.paceFull) {
             throw new HttpError(503, `upstream pacing queue is full (about ${Math.ceil(r.paceFull / 1000)}s of calls ahead)`, {}, retryAfter(r.paceFull));
@@ -1374,26 +1390,44 @@ async function fetchApi(url, deadline, endpointKey) {
             throw new HttpError(502, `upstream answered HTTP ${r.status} (${r.status === 429 ? 'rate limited' : 'forbidden'}) - upstream calls are backing off`,
                 { upstreamStatus: r.status, blocked: true, ...answerDetails(r) }, after.open ? {} : retryAfter(after.retryInMs));
         }
+        let text = r.text;
+        // meribets sends some answers encrypted, saying so in X-Type - which its API lets the page read. Should a
+        // set-up hide the header, an answer that is nothing but base64 is taken for one too.
+        if (request?.keys && (/encrypted/i.test(r.xType) || (!r.xType && /^[A-Za-z0-9+/]{16,}={0,2}$/.test(text.trim())))) {
+            try {
+                text = decryptAnswer(text, request.keys);
+            } catch (err) {
+                verdict = 'ok'; // upstream answered; it is the key it handed out that does not open the answer
+                cacheDelete(resolveApiUrl(KEYS_PATH).href); // a new key, maybe: the next call asks for it again
+                throw new HttpError(502, `the site's answer is encrypted and the key of ${KEYS_PATH} does not open it (${err.message})`,
+                    { upstreamStatus: r.status, undecryptable: true });
+            }
+        }
         let json;
-        try {
-            json = JSON.parse(r.text);
-        } catch {
-            verdict = 'fail';
-            failure = `HTTP ${r.status} with a non-JSON body`;
-            throw new HttpError(502, 'upstream did not return JSON - see GET /api/observed for the URLs the site really calls', {
-                upstreamStatus: r.status,
-                contentType: r.contentType,
-                bodySnippet: r.text.slice(0, 500),
-            });
+        if (!request?.text) {
+            try {
+                json = JSON.parse(text);
+            } catch {
+                verdict = 'fail';
+                failure = `HTTP ${r.status} with a non-JSON body`;
+                throw new HttpError(502, 'upstream did not return JSON - see GET /api/observed for the URLs the site really calls', {
+                    upstreamStatus: r.status,
+                    contentType: r.contentType,
+                    bodySnippet: text.slice(0, 500),
+                });
+            }
         }
         verdict = 'ok';
-        preferredCredentials = r.credentials;
-        credentialsConfirmed = true;
+        if (!request?.credentials) { // a mode the call itself named proves nothing about the one to use for the others
+            preferredCredentials = r.credentials;
+            credentialsConfirmed = true;
+        }
         if (r.status < 200 || r.status >= 300) {
-            throw new HttpError(502, `upstream returned HTTP ${r.status}`, { upstreamStatus: r.status, body: json });
+            throw new HttpError(502, `upstream returned HTTP ${r.status}`,
+                { upstreamStatus: r.status, ...(json === undefined ? { bodySnippet: text.slice(0, 300) } : { body: json }) });
         }
         if (r.route) snapshotCookies(r.route); // in memory, at most every 30s
-        const body = Buffer.from(r.text);
+        const body = Buffer.from(text);
         return {
             status: r.status,
             body,
@@ -1424,9 +1458,17 @@ const CACHE_RULES = [
     // CACHE_SPORTS_PREFIX (and CACHE_SPORTS_TTL_MS / CACHE_SPORTS_STALE_MS) in proxy.env. Off while the prefix is empty.
     { prefix: config.CACHE_SPORTS_PREFIX, ttlMs: config.CACHE_SPORTS_TTL_MS, staleMs: config.CACHE_SPORTS_STALE_MS },
     // meribets' match lists and sport names, which GET /api/matches reads (matches.js) - and /api/fetch with them.
-    ...(config.MATCHES_ENABLED ? [
-        { prefix: '/pc/AD009/', ttlMs: 60_000, staleMs: 10 * 60_000 },
-        { prefix: '/pc/AD017/', ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
+    ...(config.MATCHES_ENABLED || config.ODDS_ENABLED ? [{ prefix: '/pc/AD009/', ttlMs: 60_000, staleMs: 10 * 60_000 }] : []),
+    ...(config.MATCHES_ENABLED ? [{ prefix: '/pc/AD017/', ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 }] : []),
+    // ...and what GET /api/odds asks for (odds.js): prices - each form POSTed cached on its own - the live list, market
+    // names, and the key the POSTs are encrypted with.
+    ...(config.ODDS_ENABLED ? [
+        { prefix: MAIN_ODDS_PATH, ttlMs: 30_000, staleMs: 5 * 60_000 },
+        { prefix: ALL_ODDS_PATH, ttlMs: 30_000, staleMs: 5 * 60_000 },
+        { prefix: `${LIVE_ALL_ODDS_PATH}/`, ttlMs: 5_000, staleMs: 30_000 },
+        { prefix: LIVE_LIST_PATH, ttlMs: 10_000, staleMs: 60_000 },
+        { prefix: MARKET_NAMES_PATH.replace(/[^/]*$/, ''), ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
+        { prefix: KEYS_PATH, ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
     ] : []),
     // Rules for further endpoints go here. TTLs by how fast the data changes, as used for the previous target:
     // { prefix: '/api/...', ttlMs: 10_000, staleMs: 2 * 60_000 },            // live lists (prematch events)
@@ -1788,14 +1830,22 @@ app.get('/metrics', (req, res) => {
     });
 });
 
+/** What a call is, for logs: path and query, and a POST's form (shortened). */
+function describeCall(url, request) {
+    const form = request?.form;
+    if (form === undefined) return `${url.pathname}${url.search}`;
+    return `${request.method} ${url.pathname}${url.search} ${form.length > 64 ? `${form.slice(0, 61)}...` : form || '(empty form)'}`;
+}
+
 /**
  * TARGET_API_BASE + endpoint (`url`) through the cache: { entry, state, staleReason }. `state` is HIT, MISS or COALESCED
  * (a call already in flight answered it), or STALE - a copy past its TTL standing in while upstream is unavailable,
- * with `staleReason` saying why. Throws HttpError when upstream fails and no cached copy may stand in.
+ * with `staleReason` saying why. Throws HttpError when upstream fails and no cached copy may stand in. `request`: see
+ * fetchApi; one with a `form` (a POST: its body in plain text) is cached apart from the other forms sent to `url`.
  */
-async function cachedApi(url, { fresh = false, deadline }) {
+async function cachedApi(url, { fresh = false, deadline, request = null }) {
     const t0 = Date.now();
-    const key = url.href;
+    const key = request?.form === undefined ? url.href : `${url.href} ${request.method} ${request.form}`;
     const endpointKey = url.pathname;
     const rule = ruleFor(url);
     telemetry.request(endpointKey);
@@ -1815,7 +1865,7 @@ async function cachedApi(url, { fresh = false, deadline }) {
         } else {
             state = 'MISS';
             cache.misses++;
-            shared = fetchApi(url, deadline, endpointKey)
+            shared = fetchApi(url, deadline, endpointKey, request)
                 .then((entry) => {
                     if (rule) cacheSet(key, entry, rule);
                     return entry;
@@ -1826,7 +1876,7 @@ async function cachedApi(url, { fresh = false, deadline }) {
         telemetry.cache(endpointKey, state);
         const entry = await untilDeadline(shared, deadline);
         const how = state === 'MISS' ? `MISS, credentials: ${entry.credentials}` : state;
-        log(`[api] ${url.pathname}${url.search} -> ${entry.status} (${how}${PROXY_MODE === 'direct' ? '' : `, via ${entry.via}`}) in ${Date.now() - t0}ms`);
+        log(`[api] ${describeCall(url, request)} -> ${entry.status} (${how}${PROXY_MODE === 'direct' ? '' : `, via ${entry.via}`}) in ${Date.now() - t0}ms`);
         return { entry, state };
     } catch (err) {
         const e = toHttpError(err);
@@ -1947,14 +1997,22 @@ function entryJson(entry) {
 // GET /api/matches?sport=<id>&league=<id>&country=<id>&from=<time>&to=<time>&limit=&offset=   -> meribets' upcoming
 // matches (matches.js), by kickoff: { updatedAt, total, offset, more, sports, matches }. One list of every sport, asked
 // for at most once a minute (CACHE_RULES), which the filters pick from. Times: ISO 8601 or epoch milliseconds.
+// &odds=1 adds each match's main markets as GET /api/odds gives them (`markets`, [] without prices; &lines=all for every
+// line, not only the main one) and `oddsUpdatedAt`, for at most MAX_ODDS_MATCHES matches: limit then defaults to 20.
 app.get('/api/matches', async (req, res) => {
     if (!config.MATCHES_ENABLED) return res.status(404).json({ error: 'upcoming matches are off (MATCHES_ENABLED=off)' });
+    const withOdds = flagParam(req.query.odds);
+    const lines = linesParam(req.query.lines, 'main');
+    if (withOdds === null || !lines) return res.status(400).json({ error: 'odds must be 1 or 0, lines main or all' });
+    if (withOdds && !config.ODDS_ENABLED) return oddsOff(res);
     const [sportId, leagueId, countryId] = ['sport', 'league', 'country']
         .map((name) => intParam(req.query[name], { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null }));
-    const limit = intParam(req.query.limit, { min: 1, max: 5000, fallback: 500 });
+    const limit = intParam(req.query.limit, withOdds ? { min: 1, max: MAX_ODDS_MATCHES, fallback: 20 } : { min: 1, max: 5000, fallback: 500 });
     const offset = intParam(req.query.offset, { min: 0, max: 1_000_000, fallback: 0 });
     if ([sportId, leagueId, countryId, limit, offset].some(Number.isNaN)) {
-        return res.status(400).json({ error: 'sport, league and country must be ids (football: 6046), limit 1-5000, offset 0 or more' });
+        return res.status(400).json({
+            error: `sport, league and country must be ids (football: 6046), limit 1-${withOdds ? `${MAX_ODDS_MATCHES} with odds=1` : 5000}, offset 0 or more`,
+        });
     }
     const fromMs = timeParam(req.query.from);
     const toMs = timeParam(req.query.to);
@@ -1979,10 +2037,214 @@ app.get('/api/matches', async (req, res) => {
         } catch (err) {
             throw new HttpError(502, `${err.message} - see GET /api/fetch?endpoint=${MATCH_LIST_PATH}`);
         }
+        let odds = null;
+        if (withOdds && page.matches.length) {
+            const [answer, names] = await Promise.all([
+                mainOdds(page.matches.map((m) => m.id), { deadline, fresh: wantsFresh(req) }), marketNames(deadline),
+            ]);
+            for (const m of page.matches) {
+                m.markets = eventMarkets(answer.byEvent.get(m.id), { marketNames: names, home: m.home, away: m.away, lines });
+            }
+            odds = answer;
+        }
         res.set('X-Cache', list.state);
         if (list.staleReason) res.set('X-Stale-Reason', staleReasonHeader(list.staleReason));
         if (PROXY_MODE !== 'direct' && list.entry.via) res.set('X-Proxy', list.entry.via);
-        res.json({ updatedAt: iso(list.entry.storedAt), ...page });
+        if (odds) res.set('X-Odds-Cache', odds.state);
+        res.json({ updatedAt: iso(list.entry.storedAt), ...(withOdds ? { oddsUpdatedAt: iso(odds?.storedAt) } : {}), ...page });
+    } catch (err) {
+        sendError(res, err);
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Odds (odds.js): what the site's own pages ask for, its POSTs encrypted the way it encrypts them
+// ---------------------------------------------------------------------------
+
+const MAX_ODDS_MATCHES = 50; // matches one call may ask prices for: five POSTs to the site, paced like any other
+const oddsOff = (res) => res.status(404).json({ error: 'odds are off (ODDS_ENABLED=off)' });
+/** ?lines=: main or all, `fallback` when absent, null for anything else. */
+const linesParam = (value, fallback) => (value === undefined || value === '' ? fallback : value === 'main' || value === 'all' ? value : null);
+/** A 1/0 query parameter: false when absent, null for anything else. */
+const flagParam = (value) => (value === undefined || value === '' || value === '0' ? false : value === '1' ? true : null);
+
+const keysOf = new WeakMap(); // cache entry of KEYS_PATH -> its key, IV and switch
+/** The key the site's POSTs are encrypted with (odds.js parseKeys), through the cache. fetchApi drops it when it fails. */
+async function siteKeys(deadline) {
+    const url = resolveApiUrl(KEYS_PATH);
+    const { entry } = await cachedApi(url, { deadline, request: { text: true } });
+    if (!keysOf.has(entry)) {
+        try {
+            keysOf.set(entry, parseKeys(entry.body.toString('utf8')));
+        } catch (err) {
+            cacheDelete(url.href);
+            throw new HttpError(502, err.message);
+        }
+    }
+    return keysOf.get(entry);
+}
+
+/** `value` POSTed to `path` as the site does it - its form, encrypted, with the session's cookies - through the cache. */
+async function postToSite(path, value, { deadline, fresh = false }) {
+    const keys = await siteKeys(deadline);
+    const request = { method: 'POST', form: formEncode(value), body: requestBody(value, keys), contentType: FORM_TYPE, credentials: 'include', keys };
+    return cachedApi(resolveApiUrl(path), { fresh, deadline, request });
+}
+
+/** A GET whose answer the site may send encrypted, through the cache. */
+async function getFromSite(path, { deadline, fresh = false }) {
+    return cachedApi(resolveApiUrl(path), { fresh, deadline, request: { keys: await siteKeys(deadline) } });
+}
+
+/** One answer for several cached ones: X-Cache STALE if any is, else MISS, else COALESCED, else HIT; the oldest copy's time. */
+function combined(answers) {
+    const states = new Set(answers.map((a) => a.state));
+    return {
+        state: ['STALE', 'MISS', 'COALESCED'].find((state) => states.has(state)) || 'HIT',
+        storedAt: answers.length ? Math.min(...answers.map((a) => a.entry.storedAt)) : null,
+        staleReason: answers.find((a) => a.staleReason)?.staleReason ?? null,
+        via: answers.find((a) => a.entry.via)?.entry.via ?? null,
+    };
+}
+
+function sendOddsHeaders(res, info) {
+    res.set('X-Cache', info.state);
+    if (info.staleReason) res.set('X-Stale-Reason', staleReasonHeader(info.staleReason));
+    if (PROXY_MODE !== 'direct' && info.via) res.set('X-Proxy', info.via);
+}
+
+function readPrices(entry, path) {
+    try {
+        return oddsByEvent(entryJson(entry));
+    } catch (err) {
+        cacheDelete(resolveApiUrl(KEYS_PATH).href); // the site may have failed to read the form: a new key, maybe
+        throw new HttpError(502, `${err.message} - the site's answer to ${path}`);
+    }
+}
+
+/** The main markets' prices of upcoming matches `ids`, POSTed BATCH at a time (/pc/AD028): { byEvent, ...combined }. */
+async function mainOdds(ids, { deadline, fresh = false }) {
+    const sorted = [...new Set(ids)].sort((a, b) => a - b); // the same matches make the same calls, which the cache knows
+    const batches = [];
+    for (let i = 0; i < sorted.length; i += BATCH) batches.push(sorted.slice(i, i + BATCH));
+    const answers = await Promise.all(batches.map((batch) => postToSite(MAIN_ODDS_PATH, batch, { deadline, fresh })));
+    const byEvent = new Map();
+    for (const answer of answers) for (const [id, prices] of readPrices(answer.entry, MAIN_ODDS_PATH)) byEvent.set(id, prices);
+    return { byEvent, ...combined(answers) };
+}
+
+const namesOf = new WeakMap(); // cache entry of MARKET_NAMES_PATH -> Map(market id -> name)
+/** Market names; none (no upstream answer) leaves the names null - the prices come anyway. */
+async function marketNames(deadline) {
+    try {
+        const { entry } = await cachedApi(resolveApiUrl(MARKET_NAMES_PATH), { deadline });
+        if (!namesOf.has(entry)) namesOf.set(entry, marketNamesOf(entryJson(entry)));
+        return namesOf.get(entry);
+    } catch (err) {
+        logEvery(10 * 60_000, 'odds-names', logWarn, `[odds] no market names (${MARKET_NAMES_PATH}): ${err.message}`);
+        return new Map();
+    }
+}
+
+const eventsOf = new WeakMap(); // cache entry of a match list -> Map(id -> matches.js listEvent)
+/** A match list's matches by id, from `answer()` - null when there is none to be had: teams then read "Team 1". */
+async function matchesById(answer, what) {
+    try {
+        const { entry } = await answer();
+        if (!eventsOf.has(entry)) {
+            const byId = new Map();
+            for (const raw of listEvents(entryJson(entry))) {
+                const e = listEvent(raw);
+                if (e) byId.set(e.id, e);
+            }
+            eventsOf.set(entry, byId);
+        }
+        return eventsOf.get(entry);
+    } catch (err) {
+        logEvery(10 * 60_000, `odds-${what}`, logWarn, `[odds] no ${what} list for match names: ${err.message}`);
+        return null;
+    }
+}
+const upcomingById = (deadline) => matchesById(() => cachedApi(resolveApiUrl(MATCH_LIST_PATH), { deadline }), 'upcoming');
+const liveById = (deadline) => matchesById(() => postToSite(LIVE_LIST_PATH, {}, { deadline }), 'live');
+
+const matchView = (id, e) => ({
+    id, sportId: e?.sportId ?? null, leagueId: e?.leagueId ?? null, league: e?.league ?? null, countryId: e?.countryId ?? null,
+    home: e?.home ?? null, away: e?.away ?? null, kickoff: iso(e?.kickoffMs),
+});
+
+// GET /api/odds?ids=<id>,<id>,...&lines=main|all   -> the main markets of up to MAX_ODDS_MATCHES upcoming matches, as the
+// site's match lists show them (POST /pc/AD028, BATCH matches a call): { updatedAt, matches: [{ id, sportId, leagueId,
+// league, countryId, home, away, kickoff, markets }], missing } - `missing`: the ids the site has no prices for (not
+// upcoming, or none yet). A market: { id, name, lines: [{ line, main, selections: [{ id, typeId, name, price, open }] }] },
+// only its main line unless lines=all. Prices are kept 30s (CACHE_RULES); &fresh=1 asks again.
+app.get('/api/odds', async (req, res) => {
+    if (!config.ODDS_ENABLED) return oddsOff(res);
+    const raw = typeof req.query.ids === 'string' ? req.query.ids.split(',').map((v) => v.trim()).filter(Boolean) : [];
+    const ids = [...new Set(raw.map((v) => intParam(v, { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: NaN })))];
+    const lines = linesParam(req.query.lines, 'main');
+    if (!ids.length || ids.length > MAX_ODDS_MATCHES || ids.some(Number.isNaN) || !lines) {
+        return res.status(400).json({ error: `ids must be 1-${MAX_ODDS_MATCHES} match ids, comma-separated (GET /api/matches lists them); lines main or all` });
+    }
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    try {
+        const [odds, names, upcoming] = await Promise.all([
+            mainOdds(ids, { deadline, fresh: wantsFresh(req) }), marketNames(deadline), upcomingById(deadline),
+        ]);
+        const matches = [];
+        const missing = [];
+        for (const id of ids) {
+            const prices = odds.byEvent.get(id);
+            if (!prices?.length) {
+                missing.push(id);
+                continue;
+            }
+            const e = upcoming?.get(id);
+            matches.push({ ...matchView(id, e), markets: eventMarkets(prices, { marketNames: names, home: e?.home, away: e?.away, lines }) });
+        }
+        sendOddsHeaders(res, odds);
+        res.json({ updatedAt: iso(odds.storedAt), matches, missing });
+    } catch (err) {
+        sendError(res, err);
+    }
+});
+
+// GET /api/odds/<id>?lines=all|main&live=1|0   -> every market of one match: { updatedAt, live, match, markets }. An
+// upcoming match is asked for by POST /pc/AD029, a live one by GET /lc/AD029/<id> (kept 5s); which one it is comes from
+// the match lists (live=1 / live=0 says it instead). 404 when the site lists it as neither.
+app.get('/api/odds/:id', async (req, res) => {
+    if (!config.ODDS_ENABLED) return oddsOff(res);
+    const id = intParam(req.params.id, { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: NaN });
+    const lines = linesParam(req.query.lines, 'all');
+    const live = req.query.live === undefined || req.query.live === '' ? null : flagParam(req.query.live);
+    if (Number.isNaN(id) || !lines || (req.query.live !== undefined && req.query.live !== '' && live === null)) {
+        return res.status(400).json({ error: 'the match id must be a whole number (GET /api/matches lists them); lines main or all; live 1 or 0' });
+    }
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    const fresh = wantsFresh(req);
+    try {
+        const names = marketNames(deadline);
+        const upcoming = live === true ? null : await upcomingById(deadline);
+        let match = upcoming?.get(id) ?? null;
+        let isLive = live ?? (match ? match.state !== null && match.state !== EVENT_PREMATCH : null);
+        if (isLive !== false) { // live, started, or not in the pre-match list: the live list has it, or names it
+            const current = await liveById(deadline);
+            const liveMatch = current?.get(id) ?? null;
+            if (liveMatch) [match, isLive] = [liveMatch, true];
+            else if (isLive === null) {
+                if (upcoming || current) {
+                    return res.status(404).json({ error: `the site lists no upcoming or live match ${id} - GET /api/matches lists the upcoming ones` });
+                }
+                isLive = false; // neither list to go by: ask as for an upcoming match
+            }
+        }
+        const answer = isLive
+            ? await getFromSite(`${LIVE_ALL_ODDS_PATH}/${id}`, { deadline, fresh })
+            : await postToSite(ALL_ODDS_PATH, [id], { deadline, fresh });
+        const prices = readPrices(answer.entry, isLive ? LIVE_ALL_ODDS_PATH : ALL_ODDS_PATH).get(id) ?? [];
+        const markets = eventMarkets(prices, { marketNames: await names, home: match?.home, away: match?.away, lines });
+        sendOddsHeaders(res, combined([answer]));
+        res.json({ updatedAt: iso(answer.entry.storedAt), live: isLive, match: matchView(id, match), markets });
     } catch (err) {
         sendError(res, err);
     }
@@ -2050,7 +2312,8 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[target] sessions load ${TARGET_HOME_URL}; /api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
     log("  GET /api/ws/messages?since=0   (what the session page's WebSockets receive)");
-    if (config.MATCHES_ENABLED) log('  GET /api/matches?sport=6046   (upcoming matches)');
+    if (config.MATCHES_ENABLED) log(`  GET /api/matches?sport=6046${config.ODDS_ENABLED ? '&odds=1' : ''}   (upcoming matches${config.ODDS_ENABLED ? ', with their main odds' : ''})`);
+    if (config.ODDS_ENABLED) log('  GET /api/odds?ids=<id>,<id>   /api/odds/<id>   (main odds of matches, every market of one)');
     if (config.RESULTS_ENABLED) log('  GET /api/results?since=0   (finished matches)');
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);

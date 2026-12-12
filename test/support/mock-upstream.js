@@ -3,12 +3,12 @@
 // (cross-origin, for TARGET_API_BASE on another host); and HTTP forward proxies (Basic auth) - each switchable
 // into failure modes, with counters the checks read. Most checks use a sample match list on an obviously fake path, only
 // JSON the proxy passes through: /api/mock/matches?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures,
-// pagination }. GET /api/matches is checked against meribets' own pre-match list and sport names, in its shapes, under
-// MERIBETS_API_PATH.
+// pagination }. GET /api/matches and /api/odds are checked against meribets' own pre-match list, sport names and price
+// calls - encrypted like the site's - in its shapes, under MERIBETS_API_PATH.
 // The page also gets matches over a WebSocket (SOCKET_PATH) in pissbett1's protocol (wss://sp.pissbett1.com/uws-player),
 // which /api/ws/messages and the sports feed (feed.js) are tested against.
 import http from 'node:http';
-import { createHash } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash } from 'node:crypto';
 import zlib from 'node:zlib';
 
 // What the home page fetches: a large match list (over the 20 KB scripts/discover.js lists by default)
@@ -40,6 +40,67 @@ export const MERIBETS_FOOTBALL = 6046;
 export const MERIBETS_FOOTBALL_MATCHES = 20;
 export const MERIBETS_OTHER_MATCHES = 10;
 const MERIBETS_VOLLEYBALL = 154830;
+
+// meribets' price calls (odds.js), under MERIBETS_API_PATH too. The key their POSTs are encrypted with comes from
+// /dc/font/circlesvg - here another key than the site's, which the proxy has to read from there. POST /pc/AD028: main
+// markets (match result, total goals in three lines) of the upcoming matches asked for, at most MERIBETS_ODDS_BATCH a
+// call; POST /pc/AD029: every market of one (also both teams to score and an Asian handicap), answered encrypted with
+// X-Type: Encrypted as the site answers some calls; POST /lc/AD009: the live list, for an empty form; GET /lc/AD029/<id>:
+// every market of a live match (MERIBETS_LIVE_MATCH has prices); GET /pc/AD021/1: market names. A form the key does not
+// open, or that is not in the site's encoding, is answered 400 and counted (state.badForms); readable ones are kept
+// (state.forms: { path, form }).
+export const MERIBETS_KEY = 'mock-key-16bytes';
+export const MERIBETS_IV = 'mock-iv-16-bytes';
+export const MERIBETS_ODDS_BATCH = 10;
+export const MERIBETS_LIVE_MATCH = 32_000_001;
+const MERIBETS_SVG = `<svg xmlns='http://www.w3.org/2000/svg' width="500" height="300"><circle id="k" data-dx="${Buffer.from(MERIBETS_KEY).toString('base64')}" `
+    + `cx="100" cy="100" r="60"/><circle id="iv" data-dx="${Buffer.from(MERIBETS_IV).toString('base64')}" cx="100" cy="100" r="60"/>`
+    + '<circle id="epe" data-dx="1" cx="100" cy="100" r="60"/></svg>';
+const MERIBETS_MARKET_NAMES = {
+    9715498: 'Match Result', 9715500: 'Total Goals', 9715508: 'Both Teams To Score', 97110046: 'Asian Handicap',
+    9725498: 'Match Result', 9725500: 'Total Goals',
+};
+const sealed = (text) => {
+    const cipher = createCipheriv('aes-128-cbc', Buffer.from(MERIBETS_KEY), Buffer.from(MERIBETS_IV));
+    return Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]).toString('base64');
+};
+const opened = (base64) => {
+    try {
+        const decipher = createDecipheriv('aes-128-cbc', Buffer.from(MERIBETS_KEY), Buffer.from(MERIBETS_IV));
+        return Buffer.concat([decipher.update(Buffer.from(base64, 'base64')), decipher.final()]).toString('utf8');
+    } catch {
+        return null;
+    }
+};
+/** The ids of a form the site encodes from a list - 0=<id>&1=<id>... - or null for anything else. */
+function idsOfForm(form) {
+    const ids = form.split('&').map((part) => /^(\d+)=(\d+)$/.exec(part)).map((m, i) => (m && Number(m[1]) === i ? Number(m[2]) : NaN));
+    return ids.length && !ids.some(Number.isNaN) ? ids : null;
+}
+const meribetsPrice = (event, market, line, name, ae, as, price, order) => ({
+    AA: event, AB: String(market * 10 + order), AC: true, AD: true, AE: ae, AG: price, AM: '0', AN: '0', AO: `${line}${order}`,
+    AP: String(line), AQ: market, AS: as, AT: name, AU: order, AW: true,
+});
+/** A match's prices as the site sends them: main markets, or every market (`all`); live ones carry live market ids. */
+function meribetsPrices(event, { live = false, all = false } = {}) {
+    const k = event % 7;
+    const [result, totals] = live ? [9725498, 9725500] : [9715498, 9715500];
+    const prices = [
+        meribetsPrice(event, result, event * 10 + 1, 'W1', '', '0', 1.5 + k / 4, 1),
+        meribetsPrice(event, result, event * 10 + 1, 'Draw', '', '0', 3.4, 2),
+        meribetsPrice(event, result, event * 10 + 1, 'W2', '', '0', 5.2 - k / 4, 3),
+    ];
+    for (const [n, line, over, under] of [[2, '1.5', 1.3, 3.4], [3, '2.5', 1.85, 1.95], [4, '3.5', 3.1, 1.35]]) {
+        prices.push(meribetsPrice(event, totals, event * 10 + n, 'Over ({h})', line, line, over, 1));
+        prices.push(meribetsPrice(event, totals, event * 10 + n, 'Under ({h})', line, line, under, 2));
+    }
+    if (all) {
+        prices.push(meribetsPrice(event, 9715508, event * 10 + 5, 'Yes', '', '0', 1.7, 1), meribetsPrice(event, 9715508, event * 10 + 5, 'No', '', '0', 2.05, 2));
+        prices.push(meribetsPrice(event, 97110046, event * 10 + 6, '{t1} ({-h})', '0.75', '-0.75', 1.74, 1));
+        prices.push(meribetsPrice(event, 97110046, event * 10 + 6, '{t2} ({h})', '-0.75', '-0.75', 1.96, 2));
+    }
+    return prices;
+}
 
 function meribetsPrematchList(nowMs) {
     const data = {};
@@ -144,6 +205,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         refuseSockets: false,  // true: the socket's handshake answers 403 instead of switching to WebSocket
         socketMenu: true,      // false: the socket starts with a bare greeting instead of the menu (a changed protocol)
         feedMode: 'ok',        // ok | silent (subscribeToSports goes unanswered) | empty (answered without matches)
+        forms: [],             // meribets' price calls: { path, form } - each POST's form, decrypted
+        badForms: 0,           // POSTs whose form the mock meribets key did not open, or not in the site's encoding
         feedRequests: 0,       // subscribeToSports requests received
         lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
@@ -223,6 +286,16 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         if (hasClearance(req)) state.withClearance[key] = (state.withClearance[key] || 0) + 1;
         if (state.apiMode === 'block403') return send(403, { error: 'Forbidden' });
         if (state.apiMode === 'block429') return send(429, { error: 'Too many requests' });
+        if (req.method === 'POST' && url.pathname.startsWith(`${MERIBETS_API_PATH}/`)) {
+            const chunks = [];
+            req.on('data', (chunk) => chunks.push(chunk));
+            req.on('end', () => serveMeribetsPost(req, url.pathname.slice(MERIBETS_API_PATH.length), Buffer.concat(chunks).toString('utf8'), send, res, cors));
+            return undefined;
+        }
+        if (url.pathname.startsWith(`${MERIBETS_API_PATH}/lc/AD029/`)) {
+            const id = Number(url.pathname.slice(`${MERIBETS_API_PATH}/lc/AD029/`.length));
+            return send(200, { Status: 1, Data: id === MERIBETS_LIVE_MATCH ? meribetsPrices(id, { live: true }) : [] });
+        }
         switch (url.pathname) {
             case '/api/mock/matches': {
                 const status = url.searchParams.get('status') || 'SCHEDULED';
@@ -236,7 +309,46 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
             case `${MERIBETS_API_PATH}/pc/AD009/0`: return send(200, meribetsPrematchList(Date.now()));
             case `${MERIBETS_API_PATH}/pc/AD017/1`: return send(200, { Status: 1, Data: { [MERIBETS_FOOTBALL]: 'Football', [MERIBETS_VOLLEYBALL]: 'Volleyball' } });
+            case `${MERIBETS_API_PATH}/pc/AD021/1`: return send(200, { Status: 1, Data: MERIBETS_MARKET_NAMES });
+            case `${MERIBETS_API_PATH}/dc/font/circlesvg`:
+                res.writeHead(200, { 'content-type': 'image/svg+xml', ...cors });
+                return res.end(MERIBETS_SVG);
             default: return send(404, { error: 'Not found' });
+        }
+    }
+
+    // meribets' POSTs: the form decrypted with the mock key, then answered as the site answers it.
+    function serveMeribetsPost(req, endpoint, body, send, res, cors) {
+        const form = /^application\/x-www-form-urlencoded/.test(req.headers['content-type'] || '') ? opened(body.trim()) : null;
+        const ids = form ? idsOfForm(form) : null;
+        const fits = endpoint === '/lc/AD009' ? form === '' : ids && ids.length <= MERIBETS_ODDS_BATCH;
+        if (form === null || !fits) {
+            state.badForms++;
+            return send(400, { Status: 0, Message: 'unreadable form' });
+        }
+        state.forms.push({ path: endpoint, form });
+        const upcoming = meribetsPrematchList(Date.now()).Data;
+        const isUpcoming = (id) => upcoming[id] && !upcoming[id].AJ && upcoming[id].AE === 1;
+        switch (endpoint) {
+            case '/pc/AD028': {
+                const data = {};
+                for (const id of ids.filter(isUpcoming)) {
+                    data[id] = {};
+                    for (const price of meribetsPrices(id)) (data[id][price.AQ] ??= []).push(price);
+                }
+                return send(200, { Status: 1, Data: data });
+            }
+            case '/pc/AD029': {
+                const data = Object.fromEntries(ids.filter(isUpcoming).map((id) => [id, meribetsPrices(id, { all: true })]));
+                res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-type': 'Encrypted', 'access-control-expose-headers': 'X-Type', ...cors });
+                return res.end(sealed(JSON.stringify({ Status: 1, Data: data })));
+            }
+            case '/lc/AD009': {
+                const now = Date.now();
+                const live = (id, home, away) => ({ AA: id, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: now - 1_800_000, AJ: false, AQ: home, AR: away, AT: 'League 564' });
+                return send(200, { Status: 1, Data: [live(31999999, 'Started', 'Already'), live(MERIBETS_LIVE_MATCH, 'Live Home', 'Live Away')] });
+            }
+            default: return send(404, { Status: 0 });
         }
     }
 

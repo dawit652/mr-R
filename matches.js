@@ -7,7 +7,7 @@
 // array (lc/AD009, the live list), and each event is { AA id, AB sport, AC league, AD country, AE state (1 pre-match,
 // 2 live, 3 finished), AI kickoff in ms, AJ outright, AQ home, AR away, AT league name, ... }. An outright (AJ true:
 // "World Cup 2027" in AQ, no AR) is not a match. What the other codes mean is not known yet, so they are left out.
-// Prices are not in the list: the site asks for them by POST (/pc/AD028), which the proxy cannot make (deploy/README.md).
+// Prices are not in the list: the site asks for them by encrypted POSTs, which odds.js makes (GET /api/odds).
 
 export const MATCH_LIST_PATH = '/pc/AD009/0';
 export const SPORT_NAMES_PATH = '/pc/AD017/1';

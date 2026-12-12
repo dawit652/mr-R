@@ -77,9 +77,10 @@ Three settings in `proxy.env` say which site the proxy serves. Restart after cha
 | `TARGET_HOME_PATH` | `/sport/pregame?view=3` (meribets), else `/` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
 | `TARGET_API_BASE` | `https://api.meribets.com` (meribets), else `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://api.example.com/v1`); endpoints can't leave it. |
 
-The meribets defaults - these two, `TARGET_THEN_PATHS=/sport/live`, `RESULTS_ENABLED=on` and
-`MATCHES_ENABLED=on` - apply only while `TARGET_ORIGIN` is `https://www.meribets.com`; another site
-starts from `/`, stays there, calls its own origin and serves no matches or results unless they are set.
+The meribets defaults - these two, `TARGET_THEN_PATHS=/sport/live`, `RESULTS_ENABLED=on`,
+`MATCHES_ENABLED=on` and `ODDS_ENABLED=on` - apply only while `TARGET_ORIGIN` is `https://www.meribets.com`;
+another site starts from `/`, stays there, calls its own origin and serves no matches, odds or results
+unless they are set.
 
 When the target changes, comment out the previous site's `CACHE_SPORTS_PREFIX` in `proxy.env` until
 step 3 below: a prefix that belonged to the old site could match an unrelated path on the new one.
@@ -136,10 +137,11 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
 - **GET, through `/api/fetch`:** `/pc/AD009/0` every pre-match match (`/pc/AD009/6046` football only),
   and the names: `/pc/AD017/1` sports, `/pc/AD019/1` leagues, `/pc/AD020/1` teams, `/pc/AD021/1`
   markets, `/lc/AD022/1` outcomes (`1` is English).
-- **POST only - `/api/fetch` can't make them:** `/lc/AD009` the live matches, `/pc/AD028` and
-  `/lc/AD028` the main prices of the matches asked for, `/pc/AD029` and `/lc/AD029` all of a match's
-  markets. Their bodies are form data encrypted with AES-128-CBC (key and IV served by
-  `/dc/font/circlesvg`); their answers are plain JSON.
+- **POST - `/api/fetch` can't make them, `GET /api/odds` does (below):** `/lc/AD009` the live matches,
+  `/pc/AD028` and `/lc/AD028` the main prices of the matches asked for, `/pc/AD029` all of an upcoming
+  match's markets (a live one's: `GET /lc/AD029/<id>`). Their bodies are form data encrypted with
+  AES-128-CBC under the key and IV `/dc/font/circlesvg` hands out; their answers are JSON - or encrypted
+  the same way when the header `X-Type: Encrypted` says so.
 - **The socket** `wss://api.meribets.com/ws` (SignalR, after `POST /ws/negotiate`):
   `ReceiveEventUpdates` (score, clock and state of every live match), `ReceiveMainOdds` (live price
   changes of the markets the page subscribed to; base64 gzip text inside the JSON), and
@@ -147,10 +149,11 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
   ending in the character 0x1E.
 - Field names are two-letter codes. Matches: `AA` id, `AB` sport, `AC` league, `AE` state (1 pre-match,
   2 live, 3 finished), `AI` kickoff (ms), `AQ`/`AR` home/away, `AT` league name. Prices: `AA` match,
-  `AQ` market, `AT` outcome, `AE` line, `AG` price (0 with `AC` false: suspended).
+  `AQ` market, `AP` line, `AT` selection name with placeholders (`Over ({h})`, `{t1}`), `AE` line value,
+  `AS` handicap, `AG` price, `AC`/`AD` market/selection open - the rest is in `odds.js`.
 - **No results anywhere** - no page, no API call: `GET /api/results` (below) collects them.
-- **Upcoming matches:** `GET /api/matches` (below) serves `/pc/AD009/0` with names. **Odds:** none yet -
-  the price calls are the encrypted POSTs above, which the proxy cannot make (see "Upcoming matches").
+- **Upcoming matches:** `GET /api/matches` (below) serves `/pc/AD009/0` with names. **Odds:** `GET /api/odds`
+  (below) makes the encrypted price calls as the site's pages make them.
 
 Once it runs, watch `GET /health` for a while: sessions rebuilt every few minutes with
 `session.websocket.stale` mean the site's sockets stay quiet longer than `WS_STALE_SEC` (120) - raise
@@ -186,13 +189,60 @@ curl -s "127.0.0.1:8080/api/matches?from=2026-12-13T00:00:00Z&to=2026-12-14T00:0
 - Only what is known of the list's codes is served: no country names (`countryId` only). Outrights
   ("World Cup 2027") are left out, and so are matches the list already shows as started. The same list
   also gives `/api/results` the names of these matches for when they end.
-- **No odds yet.** meribets asks for prices by POST with encrypted bodies (`/pc/AD028` main prices,
-  `/pc/AD029` all of a match's markets), which the proxy cannot make. Working that request out needs the
-  live site, from a machine meribets serves (it refuses some regions, "due to regional legal
-  restrictions"): `node scripts/capture-odds.js` there records what it takes into `captures/` in about
-  two minutes - the calls with their bodies, the key, the site's code around them, the socket's price
-  messages - without cookies or tokens (the top of the script says what and how to pass it on).
+- `&odds=1` adds each match's main odds, as `GET /api/odds` gives them (below): `markets` on every
+  match (`[]` when the site has no prices for it) and `oddsUpdatedAt`; `limit=` is then 1-50, default 20.
 - `MATCHES_ENABLED=off` turns it off (`404`); on by default only for meribets.
+
+### Odds: GET /api/odds
+
+The prices meribets shows, asked for the way its own pages ask: by POST from the session page, with its
+cookies, the form encrypted under the key the site hands out (`/dc/font/circlesvg`, read again every
+hour and whenever it stops working). Worked out from a capture of the site's calls on 12 Dec 2026
+(`node scripts/capture-odds.js`).
+
+```bash
+curl -s "127.0.0.1:8080/api/matches?sport=6046&odds=1"      # the next 20 football matches with their main odds
+curl -s "127.0.0.1:8080/api/odds?ids=31719963,31719763"     # the main odds of these matches (at most 50)
+curl -s "127.0.0.1:8080/api/odds/31719963"                  # every market of one match
+```
+
+`/api/odds?ids=` answers `{ updatedAt, matches, missing }`: each match as in `/api/matches` (`id`,
+`sportId`, `leagueId`, `league`, `countryId`, `home`, `away`, `kickoff`) with its `markets`; `missing`
+lists the ids the site has no prices for (not upcoming, or none yet). A market, with the prices the site
+gave for a match on 12 Dec 2026:
+
+```json
+{ "id": 9715500, "name": "Total Goals",
+  "lines": [ { "line": 2.5, "main": true, "selections": [
+      { "id": "17611148820", "typeId": "9715448", "name": "Over (2.5)", "price": 1.8, "open": true },
+      { "id": "17611148821", "typeId": "9715449", "name": "Under (2.5)", "price": 1.9, "open": true } ] } ] }
+```
+
+- **Markets:** the ones the site's match lists show - for football on 12 Dec 2026 ten of them: W1/Draw/W2,
+  1X/12/X2, team 1/team 2, Yes/No and six over/under or handicap markets - by market `id`, with `name`
+  from the site's market names (`/pc/AD021/1`; `null` for one it has no name for). A market of one set or
+  quarter has `sequence`.
+- **Lines:** by `line`; `main` marks the line the site shows (its two outside prices closest), and only
+  that one is served unless `&lines=all`. A market without lines (match result) has one, `line: null`.
+- **Selections:** in the site's order. `name` has the teams and the line filled in (`Over (2.5)`, or the
+  home team's name and `(-0.75)`), `price` is decimal, `open: false` when the site suspended it. `id` is
+  the site's id of the selection, `typeId` what kind it is (the same for every match's "W1"); both are
+  strings.
+- `/api/odds/<id>` answers `{ updatedAt, live, match, markets }` with every market and every line
+  (`&lines=main` for the main ones). An upcoming match is asked for by `POST /pc/AD029`, a live one by
+  `GET /lc/AD029/<id>`; which one it is comes from the site's lists (`&live=1` / `&live=0` says it
+  instead). `404` when it lists the match as neither.
+- Prices are kept 30 s (a live match's 5 s): repeating a call within that answers `X-Cache: HIT` without
+  asking the site; `&fresh=1` asks again. While the site is unavailable, prices up to 5 minutes old (a live
+  match's 30 s) are served (`X-Cache: STALE` with `X-Stale-Reason`). `/api/matches?odds=1` says how its
+  odds were had in `X-Odds-Cache`.
+- What it costs the site: one POST per 10 matches - as many as its own pages put in one - plus the key and
+  the market names once an hour, all paced like every other call (`REQUEST_MIN_INTERVAL_MS`). 50 matches
+  asked for at once take about 10 s the first time.
+- Live matches' main odds (`/lc/AD028`) are not served yet: the site asks for them one market at a time
+  (`outcomeID`), so the proxy would first need each sport's live main markets (`/lc/AD003`). Every market
+  of a live match is there meanwhile: `/api/odds/<id>`.
+- `ODDS_ENABLED=off` turns it off (`404`, and `odds=1` on `/api/matches` too); on by default only for meribets.
 
 ### Finished matches: GET /api/results
 
@@ -458,7 +508,8 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 |---|---|
 | `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
 | `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
-| `GET /api/matches?sport=<id>&from=<time>&to=<time>` | Upcoming matches by kickoff, with sport, league and team names ("Upcoming matches" above) |
+| `GET /api/matches?sport=<id>&from=<time>&to=<time>&odds=1` | Upcoming matches by kickoff, with sport, league and team names, and with `odds=1` their main odds ("Upcoming matches" above) |
+| `GET /api/odds?ids=<id>,<id>` / `GET /api/odds/<id>` | The main odds of up to 50 matches / every market of one ("Odds" above) |
 | `GET /api/results?since=<next>&sport=<id>` | Finished matches with their final scores, as the session pages saw them end ("Finished matches" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
 | `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, or no sports-feed snapshot for `FEED_STALE_MIN` - see `feed`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |

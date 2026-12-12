@@ -229,6 +229,8 @@ export function loadConfig(env = process.env) {
         RESULTS_FILE: raw('RESULTS_FILE') ? file('RESULTS_FILE') : path.join(STATE_DIR, 'results.json'),
         // Upcoming matches from meribets' pre-match list (matches.js, GET /api/matches): its API, so on by default only for it
         MATCHES_ENABLED: flag('MATCHES_ENABLED', MERIBETS),
+        // Odds from meribets' price calls (odds.js, GET /api/odds and /api/matches?odds=1): likewise only for it by default
+        ODDS_ENABLED: flag('ODDS_ENABLED', MERIBETS),
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),

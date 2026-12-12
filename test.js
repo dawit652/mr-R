@@ -20,8 +20,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-    FEED_LEAGUES, FEED_MATCHES, MERIBETS_API_PATH, MERIBETS_FOOTBALL, MERIBETS_FOOTBALL_MATCHES, MERIBETS_OTHER_MATCHES, PAGE_CALLS,
-    SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
+    FEED_LEAGUES, FEED_MATCHES, MERIBETS_API_PATH, MERIBETS_FOOTBALL, MERIBETS_FOOTBALL_MATCHES, MERIBETS_LIVE_MATCH, MERIBETS_ODDS_BATCH,
+    MERIBETS_OTHER_MATCHES, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
 } from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
@@ -64,7 +64,7 @@ function client(base, headers = {}) {
         return {
             status: res.status, body, ms: Date.now() - t0,
             cache: res.headers.get('x-cache'), age: res.headers.get('age'), proxy: res.headers.get('x-proxy'),
-            retryAfter: res.headers.get('retry-after'), staleReason: res.headers.get('x-stale-reason'),
+            retryAfter: res.headers.get('retry-after'), staleReason: res.headers.get('x-stale-reason'), oddsCache: res.headers.get('x-odds-cache'),
         };
     };
     return {
@@ -677,6 +677,76 @@ async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
     proxy.kill();
 }
 
+async function mockOdds({ upstream, launch, direct, ports }) {
+    console.log("\n===== mock: odds from meribets' encrypted price calls (GET /api/odds, /api/odds/<id>, /api/matches?odds=1) =====");
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    const proxy = launch('odds', ports.instances[8], {
+        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', ODDS_ENABLED: 'on', RESULTS_ENABLED: 'off',
+        REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (ODDS_ENABLED=on, TARGET_API_BASE at the mock meribets API)')) return proxy.kill();
+    const hits = (endpoint) => upstream.hits(`${MERIBETS_API_PATH}${endpoint}`);
+    const forms = (endpoint) => upstream.state.forms.filter((f) => f.path === endpoint).map((f) => f.form);
+    const names = (market) => market?.lines?.flatMap((l) => l.selections.map((s) => `${s.name} ${s.price}`)).join(', ');
+
+    section('main odds of upcoming matches: POSTed encrypted, at most ten matches a call');
+    const ids = Array.from({ length: 12 }, (_, i) => 31_000_000 + i);
+    const r = await c.get(`/api/odds?ids=${[...ids, 99].join(',')}`);
+    check(r.status === 200 && r.body?.matches?.length === 12 && JSON.stringify(r.body.missing) === '[99]' && r.cache === 'MISS',
+        `/api/odds?ids=<12 matches>,99 -> ${r.status}, ${r.body?.matches?.length} matches with prices, missing ${JSON.stringify(r.body?.missing)}, X-Cache ${r.cache}`);
+    const sizes = forms('/pc/AD028').map((f) => f.split('&').length).sort((a, b) => b - a);
+    check(hits('/pc/AD028') === 2 && JSON.stringify(sizes) === JSON.stringify([MERIBETS_ODDS_BATCH, 3]) && upstream.state.badForms === 0,
+        `two POSTs whose forms the site's key opens: ${JSON.stringify(sizes)} matches each (bad forms: ${upstream.state.badForms})`);
+    check(hits('/dc/font/circlesvg') === 1 && hits('/pc/AD021/1') === 1, `the key and the market names were asked for once each (${hits('/dc/font/circlesvg')}, ${hits('/pc/AD021/1')})`);
+    const m0 = r.body?.matches?.find((m) => m.id === 31_000_000);
+    check(m0?.home === 'Home 0' && m0.away === 'Away 0' && m0.sportId === MERIBETS_FOOTBALL && typeof m0.kickoff === 'string'
+        && JSON.stringify(m0.markets.map((m) => m.name)) === '["Match Result","Total Goals"]',
+    `a match: ${m0?.home} v ${m0?.away}, markets ${JSON.stringify(m0?.markets?.map((m) => m.name))}`);
+    check(names(m0?.markets?.[0]) === 'W1 2.25, Draw 3.4, W2 4.45' && names(m0?.markets?.[1]) === 'Over (2.5) 1.85, Under (2.5) 1.95'
+        && m0.markets[1].lines.length === 1 && m0.markets[1].lines[0].main === true && m0.markets[1].lines[0].line === 2.5,
+    `main lines only: ${names(m0?.markets?.[0])} | ${names(m0?.markets?.[1])}`);
+    const again = await c.get(`/api/odds?ids=${[...ids, 99].reverse().join(',')}`);
+    check(again.status === 200 && again.cache === 'HIT' && hits('/pc/AD028') === 2, `the same matches in another order -> X-Cache ${again.cache}, still ${hits('/pc/AD028')} POSTs`);
+    const allLines = await c.get('/api/odds?ids=31000000&lines=all');
+    const totals = allLines.body?.matches?.[0]?.markets?.find((m) => m.id === 9715500);
+    check(allLines.status === 200 && JSON.stringify(totals?.lines?.map((l) => [l.line, l.main])) === '[[1.5,false],[2.5,true],[3.5,false]]',
+        `lines=all -> total goals ${JSON.stringify(totals?.lines?.map((l) => [l.line, l.main]))}`);
+
+    section('every market of one match: upcoming by POST /pc/AD029 (answered encrypted), live by GET /lc/AD029/<id>');
+    const one = await c.get('/api/odds/31000003');
+    const handicap = one.body?.markets?.find((m) => m.name === 'Asian Handicap');
+    check(one.status === 200 && one.body.live === false && one.body.match?.home === 'Home 3' && one.body.markets.length === 4
+        && names(handicap) === 'Home 3 (0.75) 1.74, Away 3 (-0.75) 1.96' && forms('/pc/AD029').includes('0=31000003'),
+    `/api/odds/31000003 -> ${one.status}, live ${one.body?.live}, ${one.body?.markets?.length} markets (decrypted), Asian handicap: ${names(handicap)}`);
+    const live = await c.get(`/api/odds/${MERIBETS_LIVE_MATCH}`);
+    check(live.status === 200 && live.body.live === true && live.body.match?.home === 'Live Home' && live.body.markets?.[0]?.id === 9725498
+        && hits(`/lc/AD029/${MERIBETS_LIVE_MATCH}`) === 1 && JSON.stringify(forms('/lc/AD009')) === '[""]',
+    `/api/odds/${MERIBETS_LIVE_MATCH} -> ${live.status}, live ${live.body?.live}, ${live.body?.match?.home} v ${live.body?.match?.away}, markets `
+        + `${JSON.stringify(live.body?.markets?.map((m) => m.id))}, found in the live list (asked for with an empty form, as the site asks)`);
+    const started = await c.get('/api/odds/31999999');
+    check(started.status === 200 && started.body.live === true && started.body.markets.length === 0,
+        `a started match in the pre-match list goes to the live call -> live ${started.body?.live}, ${started.body?.markets?.length} markets`);
+    const unknown = await c.get('/api/odds/123');
+    check(unknown.status === 404, `/api/odds/123 (in neither list) -> ${unknown.status} (expected 404)`);
+
+    section("/api/matches?odds=1: a page of matches with their main odds");
+    const page = await c.get(`/api/matches?sport=${MERIBETS_FOOTBALL}&odds=1&limit=5`);
+    check(page.status === 200 && page.body?.matches?.length === 5 && page.body.matches.every((m) => m.markets?.length === 2)
+        && typeof page.body.oddsUpdatedAt === 'string' && Boolean(page.oddsCache),
+    `?sport=${MERIBETS_FOOTBALL}&odds=1&limit=5 -> ${page.status}, ${page.body?.matches?.length} matches, markets ${page.body?.matches?.map((m) => m.markets?.length).join(',')}, X-Odds-Cache ${page.oddsCache}`);
+    const byDefault = await c.get(`/api/matches?sport=${MERIBETS_FOOTBALL}&odds=1`);
+    check(byDefault.status === 200 && byDefault.body?.matches?.length === 20 && byDefault.body.matches.every((m) => m.markets?.length === 2),
+        `odds=1 without a limit -> ${byDefault.body?.matches?.length} matches (expected 20)`);
+    for (const bad of ['/api/matches?odds=1&limit=51', '/api/matches?odds=yes', '/api/odds', '/api/odds?ids=1,x', `/api/odds?ids=${Array.from({ length: 51 }, (_, i) => i + 1).join(',')}`,
+        '/api/odds?ids=1&lines=some', '/api/odds/abc', '/api/odds/1?live=yes']) {
+        const res = await c.get(bad);
+        check(res.status === 400, `${bad.length > 60 ? `${bad.slice(0, 57)}...` : bad} -> ${res.status} (expected 400)`);
+    }
+    check(upstream.state.badForms === 0, `every form the mock site got was in its encoding, under its key (bad: ${upstream.state.badForms})`);
+    proxy.kill();
+}
+
 async function mockBackoff({ upstream, launch, direct, ports }) {
     console.log('\n===== mock: 403 backoff sequence and pause =====');
     const steps = [500, 1500, 6000];
@@ -950,7 +1020,7 @@ async function runMock() {
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28, base + 29],
     };
     console.log(`Mock run: fake meribets.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
@@ -972,8 +1042,8 @@ async function runMock() {
     const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
-        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockBackoff, mockProxyPool, mockPersistence,
-            mockDiscovery])
+        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockOdds, mockBackoff, mockProxyPool,
+            mockPersistence, mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {
