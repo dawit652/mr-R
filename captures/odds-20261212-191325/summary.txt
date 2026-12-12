@@ -1,0 +1,83 @@
+Captured https://www.meribets.com/sport/pregame?view=3 in 73s -> captures\odds-20261212-191325
+
+Calls to https://api.meribets.com: 61 (58 different)
+  * POST /pc/AD028  x3  [200]  sent 152 B  answer 215.3 KB  object { Status: number, Data: object(10) }
+  * POST /lc/AD028  x2  [200]  sent 2328 B  answer 24.7 KB  object { Status: number, Data: object(66) }
+  * GET /dc/font/circlesvg  x1  [200]  answer 0.4 KB
+  * GET /dc/AD001  x1  [200]  answer 0.1 KB  object { Status: number, Data: array(2) }
+  * GET /dc/AD013  x1  [200]  answer 7.5 KB  object { Status: number, Data: object(259) }
+  * GET /dc/AD033  x1  [200]  answer 3.6 KB  object { Status: number, Data: array(86) }
+  * GET /dc/system_tran/en  x1  [200]  answer 225.8 KB  object { Status: number, Data: object(2) }
+  * GET /dc/AD047  x1  [200]  answer 0.5 KB  object { Status: number, Data: string }
+  * GET /dc/SE001/1  x1  [200]  answer 0.0 KB  object { Status: number, Data: array(0) }
+  * POST /dc/AD008  x1  [200]  sent 88 B  answer 0.9 KB  object { Status: number, Data: array(1), Updated_Date: string }
+  * GET /dc/AD012/1  x1  [200]  answer 0.1 KB  object { Status: number, Data: object(10) }
+  * POST /dc/AD034  x1  [200]  sent 44 B  answer 0.1 KB  object { Status: number, Data: array(1), Updated_Date: string }
+  * POST /dc/AD006  x1  [200]  sent 44 B  answer 0.3 KB  object { Status: number, Data: array(4), Updated_Date: string }
+  * POST /dc/ND001  x1  [200]  sent 88 B  answer 0.1 KB  object { Status: number, Data: array(0), Updated_Date: string }
+  * GET /lc/AD029/31883320  x1  [200]  answer 0.0 KB  object { Status: number, Data: array(0) }
+    GET /ac/AD005  x1  [200]  answer 0.2 KB  object { Status: number, Data: object(20) }
+    GET /ac/AD004  x1  [200]  answer 0.2 KB  object { Status: number, Data: object(16) }
+    GET /ac/AD014  x1  [200]  answer 1.5 KB  object { Status: number, Data: object(33) }
+    GET /cs/CSN005  x1  [200]  answer 0.2 KB  object { Status: number, Data: object(9) }
+    GET /cs/CSN0014  x1  [200]  answer 0.2 KB  object { Status: number, Data: object(2) }
+    GET /ac/AU016  x1  [200]  answer 0.0 KB
+    GET /pc/AD016  x1  [200]  answer 13.4 KB  object { Status: number, Data: object(246) }
+    GET /cs/CSN002/1  x1  [200]  answer 3.5 KB  object { Status: number, Data: array(50) }
+    GET /pc/AD023  x1  [200]  answer 17.3 KB  object { Status: number, Data: object(301) }
+    GET /cc/CP004  x1  [200]  answer 0.0 KB  object { Status: number, Data: array(0) }
+    POST /lc/AD009  x1  [200]  sent 24 B  answer 74.1 KB  object { Status: number, Data: array(273) }
+    POST /ac/AD035  x1  [200]  sent 44 B  answer 16.9 KB  object { Status: number, Data: array(222), Updated_Date: string }
+    GET /pc/AD009/0  x1  [200]  answer 401.5 KB  object { Status: number, Data: object(1614) }
+    POST /cc/CP008  x1  [200]  sent 24 B  answer 0.2 KB  object { Status: number, Data: object(13), Updated_Date: string }
+    POST /ac/AU015  x1  [200]  sent 24 B  answer 0.1 KB  object { Status: number, Data: array(0), Updated_Date: string }
+    POST /cc/CP007  x1  [200]  sent 24 B  answer 1.3 KB  object { Status: number, Data: array(14), Updated_Date: string }
+    GET /pc/AD049  x1  [200]  answer 0.1 KB  object { Status: number, Data: array(0), Updated_Date: string }
+    POST /ac/OU008  x1  [200]  sent 24 B  answer 1.4 KB  object { Status: number, Data: array(7), Updated_Date: string }
+    POST /pc/AD030  x1  [200]  sent 44 B  answer 17.5 KB  object { Status: number, Data: array(331), Updated_Date: string }
+    GET /pc/AD009/6046  x1  [200]  answer 243.5 KB  object { Status: number, Data: object(996) }
+    GET /pc/AD024  x1  [200]  answer 538.1 KB  object { Status: number, Data: array(11364) }
+    GET /cc/CP017  x1  [200]  answer 0.4 KB  object { Status: number, Data: array(5) }
+    GET /pc/AD018/1  x1  [200]  answer 0.0 KB  object { Status: number, Data: object(0) }
+    GET /pc/AD017/1  x1  [200]  answer 4.1 KB  object { Status: number, Data: object(202) }
+    GET /pc/AD022/1  x1  [200]  answer 0.0 KB  object { Status: number, Data: object(0) }
+    GET /pc/AD019/1  x1  [200]  answer 18.3 KB  object { Status: number, Data: object(594) }
+    GET /lc/AD031  x1  [200]  answer 0.1 KB  object { Status: number, Data: array(0), Updated_Date: string }
+    GET /pc/AD027/1  x1  [200]  answer 0.0 KB  object { Status: number, Data: object(0) }
+    GET /pc/AD031  x1  [200]  answer 0.1 KB  object { Status: number, Data: array(0), Updated_Date: string }
+    GET /pc/AD021/1  x1  [200]  answer 530.0 KB  object { Status: number, Data: object(14216) }
+    GET /pc/AD020/1  x1  [200]  answer 157.3 KB  object { Status: number, Data: object(5704) }
+    GET /lc/AD043  x1  [200]  answer 0.2 KB  object { Status: number, Data: object(13) }
+    GET /pc/AD048/1  x1  [200]  answer 14.6 KB  object { Status: number, Data: object(275) }
+    GET /lc/AD022/1  x1  [200]  answer 362.5 KB  object { Status: number, Data: object(11098) }
+    POST /pc/AD003  x1  [200]  sent 24 B  answer 135.6 KB  object { Status: number, Data: object(54), Updated_Date: string }
+    POST /pc/SP001  x1  [200]  sent 44 B  answer 0.1 KB  object { Status: number, Data: array(1), Updated_Date: string }
+    POST /pc/AD032  x1  [200]  sent 44 B  answer 0.1 KB  object { Status: number, Data: array(0), Updated_Date: string }
+    POST /lc/AD003  x1  [200]  sent 24 B  answer 168.4 KB  object { Status: number, Data: object(52), Updated_Date: string }
+    GET /lc/AD021/1  x1  [200]  answer 530.0 KB  object { Status: number, Data: object(14216) }
+    POST /ws/negotiate  x1  [200]  answer 0.3 KB  object { negotiateVersion: number, connectionId: string, connectionToken: string, availableTransports: array(3) }
+    GET /pc/AD031/2026-12-11T11:05:25.932Z  x1  [200]  answer 0.1 KB  object { Status: number, Data: array(0), Updated_Date: string }
+    GET /lc/AD038/31883320  x1  [200]  answer 0.2 KB  object { Status: number, Data: object(15) }
+    GET /pc/AD025  x1  [200]  answer 1946.8 KB  object { Status: number, Data: object(12481) }
+  (* kept whole: 6 price call(s), 12 key call(s))
+
+Encryption the page asked the browser for: crypto.subtle.importKey x21, crypto.subtle.encrypt x20, crypto.subtle.decrypt x1
+
+Scripts kept whole: scripts/www.meribets.com_chunk-DSXPZ7NM.js (147.5 KB: AD028, AD029); scripts/www.meribets.com_chunk-BPDAE3ZV.js (359.3 KB: circlesvg, AD028, AD029)
+Code around AES / CBC / Pkcs7 / importKey / enc.Utf8 / enc.Base64 / enc.Hex / .encrypt( in other scripts: 2 piece(s)
+
+Sockets: wss://api.meribets.com/ws?bid=97&id=<masked>, wss://vsb128.tawk.to/s/?k=6b1d9cdd7af7ccc3e1eea0bf&cver=0&pop=false&asver=0&tkn=eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InZpc2l0b3ItYXBwbGljYXRpb24tc2VydmVyLTIwMjEwMjIifQ.eyJwaWQiOiI2YTlhNzQ1ZjgzYzE0NjM0NDgwMGQ4MGUiLCJ2aWQiOiI2YTlhNzQ1ZjgzYzE0NjM0NDgwMGQ4MGUteU5ncHl5eFhqMTVwNEV4ZzZIdWJvIiwic2lkIjoiNmIxZDljZGQ3YWY3Y2NjM2UxZWVhMGJmIiwiaWF0IjoxNzk3MTAyODEzLCJleHAiOjE3OTcxMDQ2MTMsImp0aSI6InpqUXNEQlFrU0l3TnNQS3puSDdfdyJ9.dDAppSU4X26gCt8C_NeclH3KoU82Loq2J7fnG40yzd3G34nBf3Ll3QkRGNRyX290myQyujty7OGtAgm72b1SkA&EIO=3&transport=websocket&__t=Q9hhBqU, wss://animation.ml.bcua.io/animation_json_v2?partner_id=1876222, wss://animation.ml.bcua.io/animation_json_v2?partner_id=1876222, wss://animation.ml.bcua.io/animation_json_v2?partner_id=1876222
+  received: ReceiveEventUpdates x17, ReceiveEventMarketCount x13, ReceiveMainOdds x10, ReceiveLeagueTeamTranslation x1
+  other messages: 14
+  the page sent: (handshake), Subscribe, UnSubscribe
+
+Steps:
+  [0s] load - https://www.meribets.com/sport/pregame?view=3
+  [6s] loaded - HTTP 200, "Meribet - Play, Stay, Win" - waiting 15s for prices
+  [21s] scroll - down the list, to load more matches and their prices
+  [34s] open a match - pre-match: found nothing to click
+  [42s] markets - pre-match: no AD029 call followed
+  [45s] move on - to /sport/live by its link, now at /sport/live
+  [45s] listen - on the live page for 20s: live prices and their changes
+  [65s] open a match - live: clicked a team name ("Manchester City")
+  [73s] markets - live: the page asked for all markets (AD029)
