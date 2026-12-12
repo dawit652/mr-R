@@ -60,8 +60,8 @@ test('a finished match becomes a result with the names its match list gave', (t)
     const { results, next, more, reset } = b.read();
     assert.deepEqual([next, more, reset], [1, false, false]);
     assert.deepEqual(results, [{
-        id: 31878897, sportId: 6046, sport: 'Football', leagueId: 1913, league: 'Serie C', countryId: 97117,
-        home: 'Foggia', away: 'Team Altamura', kickoff: new Date(KICKOFF).toISOString(),
+        id: 31878897, sportId: 6046, sport: 'Football', leagueId: 1913, league: 'Serie C', countryId: 97117, country: null,
+        homeId: 3875, home: 'Foggia', awayId: 300773, away: 'Team Altamura', kickoff: new Date(KICKOFF).toISOString(),
         score: '3:3', detail: '3:3 (1H 2:2, 2H 1:1, PEN 0:0)', periods: { '1H': '2:2', '2H': '1:1', PEN: '0:0' }, period: 'FT',
         finishedAt: new Date(KICKOFF + 2 * 3_600_000).toISOString(), corrections: 0, messages: 1, seq: 1,
         updatedAt: new Date(KICKOFF + 2 * 3_600_000).toISOString(),
@@ -161,6 +161,40 @@ test('the file keeps results across restarts; a missing or broken one means none
     assert.equal(new ResultsBook({ keepMs: 1, file, logger }).load(), null);
     assert.equal(warnings.length, 2);
     assert.equal(fs.readdirSync(path.dirname(file)).filter((f) => f.endsWith('.tmp')).length, 0);
+});
+
+test('read with the site\'s names: country, and the league and teams as the site shows them - what is kept stays as it came', (t) => {
+    const { b } = book(t);
+    b.takeApi('/lc/AD009', liveList);
+    b.takeSocket(updates([finished(31878897, '1:0', '1:0'), finished(31823207, '3:0', '3:0')]));
+    const names = {
+        countries: new Map([[97117, 'Italy'], [9722, 'Austria']]),
+        leagues: new Map([[1913, 'Serie C - Girone C']]),
+        teams: new Map([[3875, 'Calcio Foggia 1920']]),
+        sports: new Map([[6046, 'Soccer']]),
+    };
+    const [foggia, klagenfurt] = b.read({ names }).results;
+    assert.deepEqual([foggia.country, foggia.league, foggia.home, foggia.away, foggia.sport],
+        ['Italy', 'Serie C - Girone C', 'Calcio Foggia 1920', 'Team Altamura', 'Soccer']);
+    assert.deepEqual([klagenfurt.country, klagenfurt.league, klagenfurt.homeId, klagenfurt.home], ['Austria', 'AVL 1. Bundesliga', null, 'VBK Klagenfurt']);
+    assert.deepEqual([b.results.get(31878897).home, b.results.get(31878897).league], ['Foggia', 'Serie C'], 'the book keeps the lists\' names');
+    assert.equal(b.read().results[0].country, null, 'no names given: no country');
+});
+
+test('a file written before team ids and countries still loads, and its results are read with names', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-r-results-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'results.json');
+    const old = { // as df57867 wrote it: no homeId, awayId or country
+        id: 31878897, sportId: 6046, sport: 'Football', leagueId: 1913, league: 'Serie C', countryId: 97117, home: 'Foggia', away: 'Team Altamura',
+        kickoff: new Date(KICKOFF).toISOString(), score: '1:0', detail: '1:0', periods: {}, period: 'FT',
+        finishedAt: new Date(KICKOFF + 2 * 3_600_000).toISOString(), corrections: 0, messages: 1, seq: 4, updatedAt: new Date(KICKOFF + 2 * 3_600_000).toISOString(),
+    };
+    fs.writeFileSync(file, JSON.stringify({ savedAt: old.updatedAt, seq: 4, results: [old] }));
+    const { b } = book(t, { file });
+    assert.deepEqual(b.load(), { file, results: 1 });
+    const [r] = b.read({ names: { countries: new Map([[97117, 'Italy']]), teams: new Map([[3875, 'Calcio Foggia 1920']]) } }).results;
+    assert.deepEqual([r.id, r.country, r.homeId, r.home, r.awayId, r.away, r.score, r.seq], [31878897, 'Italy', null, 'Foggia', null, 'Team Altamura', '1:0', 4]);
 });
 
 test('the snapshot for /health', (t) => {

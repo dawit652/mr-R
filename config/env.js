@@ -227,7 +227,11 @@ export function loadConfig(env = process.env) {
         RESULTS_ENABLED: flag('RESULTS_ENABLED', MERIBETS),
         RESULTS_KEEP_MS: number('RESULTS_KEEP_HOURS', 48, { min: 1, max: 24 * 30 }) * 3_600_000,
         RESULTS_FILE: raw('RESULTS_FILE') ? file('RESULTS_FILE') : path.join(STATE_DIR, 'results.json'),
-        // Upcoming matches from meribets' pre-match list (matches.js, GET /api/matches): its API, so on by default only for it
+        // How often (jittered) the site's match lists and names are read while results are on, so that every match has
+        // its names when it ends - the session page alone loads only the lists of the pages it shows (0 = never)
+        RESULTS_REFRESH_MS: number('RESULTS_REFRESH_MINUTES', 5, { min: 0, max: 24 * 60 }) * 60_000,
+        // Upcoming matches and leagues from meribets' pre-match lists (matches.js, GET /api/matches, GET /api/leagues): its
+        // API, so on by default only for it
         MATCHES_ENABLED: flag('MATCHES_ENABLED', MERIBETS),
         // Odds from meribets' price calls (odds.js, GET /api/odds and /api/matches?odds=1): likewise only for it by default
         ODDS_ENABLED: flag('ODDS_ENABLED', MERIBETS),

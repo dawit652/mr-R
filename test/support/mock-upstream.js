@@ -35,18 +35,30 @@ const fixture = (i, status) => ({
 // TARGET_API_BASE at it): the pre-match lists keyed by event id, split as meribets splits them - /pc/AD009/6046
 // football's (MERIBETS_FOOTBALL_MATCHES matches, an outright and a match that has started, neither of them upcoming;
 // Status 0 while setMeribetsFootball(false)), /pc/AD009/0 every other sport's (MERIBETS_OTHER_MATCHES volleyball
-// matches), all kicking off 1-30 hours from the call (in reverse order) - and /pc/AD017/1, the sport names.
+// matches), all kicking off 1-30 hours from the call (in reverse order) - and the name lists: /pc/AD017/1 sport names,
+// /pc/AD018/1 country display names (empty, as the site's are today), /pc/AD019/1 league display names (only EFL Cup),
+// /pc/AD020/1 team display names (MERIBETS_TEAM_NAMES: the first two matches' teams), /pc/AD023 the country list
+// (England, Austria) and /pc/AD024 the league catalogue (one league twice, and La Liga, which has no match).
 export const MERIBETS_API_PATH = '/api/meribets';
 export const MERIBETS_FOOTBALL = 6046;
 export const MERIBETS_FOOTBALL_MATCHES = 20;
 export const MERIBETS_OTHER_MATCHES = 10;
 const MERIBETS_VOLLEYBALL = 154830;
+/** Team ids of the mock's matches: match i plays team MERIBETS_TEAM + 2i at home and MERIBETS_TEAM + 2i + 1 away. */
+export const MERIBETS_TEAM = 500_000;
+export const MERIBETS_TEAM_NAMES = { 500000: 'Arsenal', 500001: 'Chelsea', 500002: 'Liverpool', 500003: 'Everton' };
+export const MERIBETS_COUNTRIES = { 97257: 'England', 9722: 'Austria' };
+export const MERIBETS_LEAGUE_NAMES = { 564: 'EFL Cup' };
+export const MERIBETS_CATALOGUE = [
+    { AA: 564, AB: 'Carabao Cup', AC: 1 }, { AA: 565, AB: 'League One', AC: 2 }, { AA: 566, AB: 'League Two', AC: 3 },
+    { AA: 1421, AB: 'AVL', AC: 4 }, { AA: 564, AB: 'EFL Cup', AC: 5 }, { AA: 545, AB: 'La Liga', AC: 6 },
+];
 
 // meribets' price calls (odds.js), under MERIBETS_API_PATH too. The key their POSTs are encrypted with comes from
 // /dc/font/circlesvg - here another key than the site's, which the proxy has to read from there. POST /pc/AD028: main
 // markets (match result, total goals in three lines) of the upcoming matches asked for, at most MERIBETS_ODDS_BATCH a
 // call; POST /pc/AD029: every market of one (also both teams to score and an Asian handicap), answered encrypted with
-// X-Type: Encrypted as the site answers some calls; POST /lc/AD009: the live list, for an empty form; GET /lc/AD029/<id>:
+// X-Type: Encrypted as the site answers some calls; POST /lc/AD009: the live list, for an empty form (encrypted too); GET /lc/AD029/<id>:
 // every market of a live match (MERIBETS_LIVE_MATCH has prices); GET /pc/AD021/1: market names. A form the key does not
 // open, or that is not in the site's encoding, is answered 400 and counted (state.badForms); readable ones are kept
 // (state.forms: { path, form }).
@@ -113,6 +125,7 @@ function meribetsPrematchList(nowMs, sport = null) {
         const league = football ? 564 + (i % 3) : 1421;
         data[id] = {
             AA: id, AB: football ? MERIBETS_FOOTBALL : MERIBETS_VOLLEYBALL, AC: league, AD: football ? 97257 : 9722, AE: 1,
+            AF: MERIBETS_TEAM + 2 * i, AG: MERIBETS_TEAM + 2 * i + 1,
             AI: nowMs + (count - i) * 3_600_000, AJ: false, AQ: `Home ${i}`, AR: `Away ${i}`, AT: `League ${league}`,
         };
     }
@@ -315,6 +328,14 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                 return send(200, state.meribetsFootball ? meribetsPrematchList(Date.now(), MERIBETS_FOOTBALL) : { Status: 0, Data: null });
             case `${MERIBETS_API_PATH}/pc/AD009/0`: return send(200, meribetsPrematchList(Date.now(), 0));
             case `${MERIBETS_API_PATH}/pc/AD017/1`: return send(200, { Status: 1, Data: { [MERIBETS_FOOTBALL]: 'Football', [MERIBETS_VOLLEYBALL]: 'Volleyball' } });
+            case `${MERIBETS_API_PATH}/pc/AD018/1`: return send(200, { Status: 1, Data: {} });
+            case `${MERIBETS_API_PATH}/pc/AD019/1`: return send(200, { Status: 1, Data: MERIBETS_LEAGUE_NAMES });
+            case `${MERIBETS_API_PATH}/pc/AD020/1`: return send(200, { Status: 1, Data: MERIBETS_TEAM_NAMES });
+            case `${MERIBETS_API_PATH}/pc/AD023`: return send(200, {
+                Status: 1,
+                Data: Object.fromEntries(Object.entries(MERIBETS_COUNTRIES).map(([id, name], n) => [id, { AA: Number(id), AB: name, AC: n + 1, AD: 'xx' }])),
+            });
+            case `${MERIBETS_API_PATH}/pc/AD024`: return send(200, { Status: 1, Data: MERIBETS_CATALOGUE });
             case `${MERIBETS_API_PATH}/pc/AD021/1`: return send(200, { Status: 1, Data: MERIBETS_MARKET_NAMES });
             case `${MERIBETS_API_PATH}/dc/font/circlesvg`:
                 res.writeHead(200, { 'content-type': 'image/svg+xml', ...cors });
@@ -352,7 +373,10 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             case '/lc/AD009': {
                 const now = Date.now();
                 const live = (id, home, away) => ({ AA: id, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: now - 1_800_000, AJ: false, AQ: home, AR: away, AT: 'League 564' });
-                return send(200, { Status: 1, Data: [live(31999999, 'Started', 'Already'), live(MERIBETS_LIVE_MATCH, 'Live Home', 'Live Away')] });
+                // Answered encrypted, as the site may answer its POSTs: only the proxy, with the key, reads it.
+                const list = { Status: 1, Data: [live(31999999, 'Started', 'Already'), live(MERIBETS_LIVE_MATCH, 'Live Home', 'Live Away')] };
+                res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-type': 'Encrypted', 'access-control-expose-headers': 'X-Type', ...cors });
+                return res.end(sealed(JSON.stringify(list)));
             }
             default: return send(404, { Status: 0 });
         }
@@ -448,6 +472,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setFeedMode: (mode) => { state.feedMode = mode; },
         setMeribetsFootball: (on) => { state.meribetsFootball = on; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
+        // A text frame to every open socket - e.g. a SignalR record, as meribets' socket sends them ({...}\x1e)
+        sendSocketText: (text) => { for (const socket of upgraded) if (!socket.destroyed) socket.write(wsFrame(1, Buffer.from(text))); },
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
         hits: (key) => state.hits[key] || 0,
         times: (key) => state.hitTimes[key] || [],

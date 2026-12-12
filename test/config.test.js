@@ -26,6 +26,7 @@ test('defaults match the documented values', () => {
     assert.equal(c.RESULTS_ENABLED, true);
     assert.equal(c.RESULTS_KEEP_MS, 48 * 3_600_000);
     assert.equal(c.RESULTS_FILE, path.join(ROOT, '.proxy-state', 'results.json'));
+    assert.equal(c.RESULTS_REFRESH_MS, 5 * 60_000);
     assert.equal(c.MATCHES_ENABLED, true);
     assert.equal(c.ODDS_ENABLED, true);
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
@@ -95,6 +96,9 @@ test("meribets' pages, API host, results, matches and odds are the defaults only
     assert.equal(set.RESULTS_KEEP_MS, 6 * 3_600_000);
     assert.equal(set.RESULTS_FILE, path.join(ROOT, 'x', 'r.json'));
     assert.throws(() => loadConfig({ RESULTS_KEEP_HOURS: '0' }), /RESULTS_KEEP_HOURS=0 is invalid/);
+    assert.equal(loadConfig({ RESULTS_REFRESH_MINUTES: '0.5' }).RESULTS_REFRESH_MS, 30_000);
+    assert.equal(loadConfig({ RESULTS_REFRESH_MINUTES: '0' }).RESULTS_REFRESH_MS, 0, '0: never');
+    assert.throws(() => loadConfig({ RESULTS_REFRESH_MINUTES: '-1' }), /RESULTS_REFRESH_MINUTES=-1 is invalid/);
 });
 
 test('target settings that would point somewhere unintended are rejected', () => {

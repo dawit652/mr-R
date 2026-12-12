@@ -1,20 +1,39 @@
-// Upcoming matches (GET /api/matches): meribets' pre-match lists, every match not started yet - football in a list of
-// its own, GET /pc/AD009/6046, every other sport in GET /pc/AD009/0. Its pages ask for both and merge them (its scripts
-// of 12 Dec 2026: bindPrematchEvents([6046, 0]), the football list only while the site offers football), and so does
-// mergeLists. The matches are read into plain fields, with the sport names of GET /pc/AD017/1 (1: English). proxy.js
-// asks for the lists through the session page like /api/fetch does, and caches them (CACHE_RULES), so however often
-// /api/matches is read, the site gets each list once a minute at most.
+// Upcoming matches (GET /api/matches) and leagues (GET /api/leagues): meribets' pre-match lists, every match not started
+// yet - football in a list of its own, GET /pc/AD009/6046, every other sport in GET /pc/AD009/0. Its pages ask for both
+// and merge them (its scripts of 12 Dec 2026: bindPrematchEvents([6046, 0]), the football list only while the site
+// offers football), and so does mergeLists. The matches are read into plain fields, with the display names of the
+// site's name lists (below). proxy.js asks for the lists through the session page like /api/fetch does, and caches
+// them (CACHE_RULES), so however often /api/matches is read, the site gets each list once a minute at most.
 //
-// A match list as meribets sent it on 12 Dec 2026 (test/matches.test.js): `Data` is keyed by event id (pc/AD009) or an
-// array (lc/AD009, the live list), and each event is { AA id, AB sport, AC league, AD country, AE state (1 pre-match,
-// 2 live, 3 finished), AI kickoff in ms, AJ outright, AQ home, AR away, AT league name, ... }. An outright (AJ true:
-// "World Cup 2027" in AQ, no AR) is not a match. What the other codes mean is not known yet, so they are left out.
+// What the site answers (12 Dec 2026, decoded from its own scripts; test/matches.test.js). Answers come in the
+// `{ Status: 1, Data }` envelope and are read defensively - anything else reads as no list, or as no names:
+//
+//   /pc/AD009/6046, /pc/AD009/0   `Data` keyed by event id; /lc/AD009 (the live list, POST {}) an array. Each event:
+//       AA id, AB sport id, AC league id, AD country id, AE status (1 pre-match, 2 live, 3 finished), AF home team id,
+//       AG away team id, AH odd count, AI kickoff in ms, AJ outright, AK upcoming, AL bet count, AM event time,
+//       AN period, AO score, AP set scores, AQ home name, AR away name, AS bet status, AT league name, AU live delay,
+//       AV MBC. An outright (AJ true: "World Cup 2027" in AQ, no AR) is not a match.
+//   /pc/AD017/1   { id: name }   sport names (1: English)
+//   /pc/AD018/1   { id: name }   country display names (empty on 12 Dec 2026)
+//   /pc/AD019/1   { id: name }   league display names, about 594 ("545": "La Liga")
+//   /pc/AD020/1   { id: name }   team display names, about 5704 (157 KB)
+//   /pc/AD023     { id: { AA id, AB country name, AC sequence, AD flag class } }, about 301 ("971": World, "wd")
+//   /pc/AD024     [{ AA league id, AB league name, AC sequence }], about 11364 with duplicates; no sport, no country
+//
+// How the site names things: translate("L" + leagueId, { Default: event.AT }) - a league's AD019 name, else the event's
+// own; a team's AD020 name, else AQ/AR; a country's AD018 name, else AD023's AB. It reloads league names hourly and
+// country names daily; proxy.js caches them as long (CACHE_RULES).
 // Prices are not in the list: the site asks for them by encrypted POSTs, which odds.js makes (GET /api/odds).
 
 export const FOOTBALL = 6046;
 /** The pre-match lists, in the order the site's pages ask for them: football's, then every other sport's. */
 export const MATCH_LIST_PATHS = [`/pc/AD009/${FOOTBALL}`, '/pc/AD009/0'];
 export const SPORT_NAMES_PATH = '/pc/AD017/1';
+export const COUNTRY_NAMES_PATH = '/pc/AD018/1';
+export const LEAGUE_NAMES_PATH = '/pc/AD019/1';
+export const TEAM_NAMES_PATH = '/pc/AD020/1';
+export const COUNTRIES_PATH = '/pc/AD023';
+export const LEAGUES_PATH = '/pc/AD024';
 export const EVENT_PREMATCH = 1;
 export const EVENT_FINISHED = 3;
 
@@ -32,7 +51,7 @@ export function listEvent(e) {
     const kickoff = Number(e.AI);
     return {
         id, sportId: int(e.AB), leagueId: int(e.AC), countryId: int(e.AD), state: int(e.AE),
-        home: text(e.AQ), away: text(e.AR), league: text(e.AT),
+        homeId: int(e.AF), awayId: int(e.AG), home: text(e.AQ), away: text(e.AR), league: text(e.AT),
         kickoffMs: Number.isFinite(kickoff) && kickoff > 0 ? kickoff : null,
     };
 }
@@ -67,26 +86,130 @@ export function mergeLists(bodies) {
     return { Status: 1, Data: [...byId.values()] };
 }
 
-/** Sport id -> name, from /pc/AD017/<language> ({ Status: 1, Data: { 6046: "Football", ... } }); empty for anything else. */
-export function sportNamesOf(body) {
+/** Id -> name, from a name list ({ Status: 1, Data: { 6046: "Football", ... } }: AD017-AD020); empty for anything else. */
+export function namesOf(body) {
     const names = new Map();
-    if (!isAnswer(body)) return names;
+    if (!isAnswer(body) || Array.isArray(body.Data)) return names;
     for (const [id, name] of Object.entries(body.Data)) if (int(id) !== null && text(name)) names.set(int(id), text(name));
     return names;
+}
+
+/** Sport id -> name, from /pc/AD017/<language>. */
+export const sportNamesOf = namesOf;
+
+/** The records of an answer whose `Data` is an array or keyed by id; [] for anything else. */
+const recordsOf = (body) => (isAnswer(body) ? (Array.isArray(body.Data) ? body.Data : Object.values(body.Data)) : [])
+    .filter((r) => r && typeof r === 'object');
+
+/**
+ * Country id -> name as the site shows it: the display name of /pc/AD018/<language> (`ad018`), else the name in the
+ * country list /pc/AD023 (`ad023`: { AA id, AB name, ... }). Either may be missing or no answer.
+ */
+export function countriesOf(ad023, ad018) {
+    const countries = new Map();
+    for (const c of recordsOf(ad023)) {
+        const id = int(c.AA);
+        if (id !== null && text(c.AB)) countries.set(id, text(c.AB));
+    }
+    for (const [id, name] of namesOf(ad018)) countries.set(id, name);
+    return countries;
+}
+
+/**
+ * Every league the site knows, from /pc/AD024 ([{ AA league id, AB name, AC sequence }], each league there once or
+ * more): league id -> { id, name, sequence }, each league once - its first entry with a name.
+ */
+export function leagueCatalogue(ad024) {
+    const leagues = new Map();
+    for (const l of recordsOf(ad024)) {
+        const id = int(l.AA);
+        if (id === null || leagues.has(id) || !text(l.AB)) continue;
+        leagues.set(id, { id, name: text(l.AB), sequence: int(l.AC) });
+    }
+    return leagues;
+}
+
+/** The name the site shows for `id` (a display name of `names`), else `fallback`. */
+const shown = (names, id, fallback) => (id !== null && id !== undefined && names?.get(id)) || fallback || null;
+
+/**
+ * The display names of an event as the site shows them, from `names` ({ sports, countries, leagues, teams }: Maps,
+ * each optional) and the event's own names (a matches.js listEvent).
+ */
+export function namedEvent(e, names = {}) {
+    return {
+        sport: shown(names.sports, e.sportId, null),
+        country: shown(names.countries, e.countryId, null),
+        league: shown(names.leagues, e.leagueId, e.league),
+        home: shown(names.teams, e.homeId, e.home),
+        away: shown(names.teams, e.awayId, e.away),
+    };
+}
+
+/** The upcoming matches of a match list: not started (state 1, or none given), no outrights. */
+function upcomingEvents(body) {
+    const events = [];
+    for (const raw of listEvents(body)) {
+        const e = listEvent(raw);
+        if (e && (e.state === null || e.state === EVENT_PREMATCH)) events.push(e);
+    }
+    return events;
+}
+
+const byName = (a, b) => (a === null) - (b === null) || (a ?? '').localeCompare(b ?? '');
+
+/**
+ * The leagues of a pre-match list that have upcoming matches, with their counts: [{ id, name, sportId, sport,
+ * countryId, country, matches, nextKickoff }], by sport, then country, then league name (names without one last).
+ * `names`: { sports, countries, leagues, teams, catalogue } - Maps, each optional; `catalogue` is leagueCatalogue's.
+ * Of one sport / country when given. With `all`, every league of the catalogue without an upcoming match follows,
+ * its sport and country unknown (null) - so a sport or country asked for leaves those out.
+ */
+export function leaguesOf(body, names = {}, { all = false, sportId = null, countryId = null } = {}) {
+    const byId = new Map();
+    for (const e of upcomingEvents(body)) {
+        if (e.leagueId === null) continue;
+        if ((sportId !== null && e.sportId !== sportId) || (countryId !== null && e.countryId !== countryId)) continue;
+        let league = byId.get(e.leagueId);
+        if (!league) {
+            const named = namedEvent(e, names);
+            league = {
+                id: e.leagueId, name: named.league ?? names.catalogue?.get(e.leagueId)?.name ?? null,
+                sportId: e.sportId, sport: named.sport, countryId: e.countryId, country: named.country, matches: 0, nextKickoffMs: null,
+            };
+            byId.set(e.leagueId, league);
+        }
+        league.matches++;
+        if (e.kickoffMs !== null && (league.nextKickoffMs === null || e.kickoffMs < league.nextKickoffMs)) league.nextKickoffMs = e.kickoffMs;
+        if (league.name === null && e.league) league.name = e.league;
+    }
+    const leagues = [...byId.values()].map(({ nextKickoffMs, ...l }) => ({ ...l, nextKickoff: iso(nextKickoffMs) }));
+    if (all && sportId === null && countryId === null) {
+        for (const l of names.catalogue?.values() ?? []) {
+            if (byId.has(l.id)) continue;
+            leagues.push({
+                id: l.id, name: shown(names.leagues, l.id, l.name), sportId: null, sport: null, countryId: null, country: null, matches: 0, nextKickoff: null,
+            });
+        }
+    }
+    return leagues.sort((a, b) => byName(a.sport, b.sport) || (a.sportId ?? Infinity) - (b.sportId ?? Infinity)
+        || byName(a.country, b.country) || (a.countryId ?? Infinity) - (b.countryId ?? Infinity)
+        || byName(a.name, b.name) || a.id - b.id);
 }
 
 /**
  * The upcoming matches of a pre-match list: not started (state 1, or none given), no outrights, kicking off from
  * `fromMs` to `toMs` (epoch ms) when given, of one sport / league / country when given; by kickoff, then id, `limit`
- * of them from `offset`. `sports` counts the matches of each sport in that time range - what `sportId` can take.
+ * of them (all by default) from `offset`. Names as the site shows them (namedEvent): `names` is { sports, countries,
+ * leagues, teams }, Maps, each optional; `sportNames` stands in for names.sports. `sports` counts the matches of each
+ * sport in that time range - what `sportId` can take.
  */
 export function upcomingMatches(body, {
-    sportNames = new Map(), sportId = null, leagueId = null, countryId = null, fromMs = null, toMs = null, limit = 500, offset = 0,
+    names = {}, sportNames = null, sportId = null, leagueId = null, countryId = null, fromMs = null, toMs = null, limit = Infinity, offset = 0,
 } = {}) {
+    const known = { ...names, sports: names.sports ?? sportNames ?? new Map() };
     const inRange = [];
-    for (const raw of listEvents(body)) {
-        const e = listEvent(raw);
-        if (!e || (e.state !== null && e.state !== EVENT_PREMATCH)) continue;
+    for (const e of upcomingEvents(body)) {
         if ((fromMs !== null || toMs !== null) && e.kickoffMs === null) continue; // a time range asked: unknown kickoffs are out
         if (fromMs !== null && e.kickoffMs < fromMs) continue;
         if (toMs !== null && e.kickoffMs > toMs) continue;
@@ -95,15 +218,18 @@ export function upcomingMatches(body, {
     const perSport = new Map();
     for (const e of inRange) perSport.set(e.sportId, (perSport.get(e.sportId) ?? 0) + 1);
     const sports = [...perSport]
-        .map(([id, matches]) => ({ id, name: sportNames.get(id) ?? null, matches }))
+        .map(([id, matches]) => ({ id, name: shown(known.sports, id, null), matches }))
         .sort((a, b) => b.matches - a.matches || (a.id ?? 0) - (b.id ?? 0));
     const chosen = inRange
         .filter((e) => (sportId === null || e.sportId === sportId) && (leagueId === null || e.leagueId === leagueId)
             && (countryId === null || e.countryId === countryId))
         .sort((a, b) => (a.kickoffMs ?? Infinity) - (b.kickoffMs ?? Infinity) || a.id - b.id); // NaN (both unknown) -> by id
-    const matches = chosen.slice(offset, offset + limit).map((e) => ({
-        id: e.id, sportId: e.sportId, sport: sportNames.get(e.sportId) ?? null, leagueId: e.leagueId, league: e.league,
-        countryId: e.countryId, home: e.home, away: e.away, kickoff: iso(e.kickoffMs),
-    }));
+    const matches = chosen.slice(offset, offset + limit).map((e) => {
+        const named = namedEvent(e, known);
+        return {
+            id: e.id, sportId: e.sportId, sport: named.sport, leagueId: e.leagueId, league: named.league, countryId: e.countryId,
+            country: named.country, homeId: e.homeId, home: named.home, awayId: e.awayId, away: named.away, kickoff: iso(e.kickoffMs),
+        };
+    });
     return { total: chosen.length, offset, more: offset + matches.length < chosen.length, sports, matches };
 }

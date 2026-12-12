@@ -136,8 +136,9 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
 
 - **GET, through `/api/fetch`:** the pre-match matches in two lists - `/pc/AD009/6046` football,
   `/pc/AD009/0` every other sport (the site's pages ask for both) - and the names: `/pc/AD017/1`
-  sports, `/pc/AD019/1` leagues, `/pc/AD020/1` teams, `/pc/AD021/1` markets, `/lc/AD022/1` outcomes
-  (`1` is English).
+  sports, `/pc/AD018/1` countries (empty for now), `/pc/AD019/1` leagues, `/pc/AD020/1` teams,
+  `/pc/AD021/1` markets, `/lc/AD022/1` outcomes (`1` is English); `/pc/AD023` the country list and
+  `/pc/AD024` every league the site knows (without sport or country).
 - **POST - `/api/fetch` can't make them, `GET /api/odds` does (below):** `/lc/AD009` the live matches,
   `/pc/AD028` and `/lc/AD028` the main prices of the matches asked for, `/pc/AD029` all of an upcoming
   match's markets (a live one's: `GET /lc/AD029/<id>`). Their bodies are form data encrypted with
@@ -148,12 +149,14 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
   changes of the markets the page subscribed to; base64 gzip text inside the JSON), and
   `ReceiveEventMarketCount`. `GET /api/ws/messages` serves its frames as `text`: JSON records, each
   ending in the character 0x1E.
-- Field names are two-letter codes. Matches: `AA` id, `AB` sport, `AC` league, `AE` state (1 pre-match,
-  2 live, 3 finished), `AI` kickoff (ms), `AQ`/`AR` home/away, `AT` league name. Prices: `AA` match,
+- Field names are two-letter codes. Matches: `AA` id, `AB` sport, `AC` league, `AD` country, `AE` state
+  (1 pre-match, 2 live, 3 finished), `AF`/`AG` home/away team ids, `AI` kickoff (ms), `AQ`/`AR` home/away,
+  `AT` league name - the full table is at the top of `matches.js`. Prices: `AA` match,
   `AQ` market, `AP` line, `AT` selection name with placeholders (`Over ({h})`, `{t1}`), `AE` line value,
   `AS` handicap, `AG` price, `AC`/`AD` market/selection open - the rest is in `odds.js`.
 - **No results anywhere** - no page, no API call: `GET /api/results` (below) collects them.
-- **Upcoming matches:** `GET /api/matches` (below) serves both pre-match lists with names.
+- **Upcoming matches and leagues:** `GET /api/matches` and `GET /api/leagues` (below) serve both
+  pre-match lists with country, league and team names.
   **Odds:** `GET /api/odds` (below) makes the encrypted price calls as the site's pages make them.
 
 Once it runs, watch `GET /health` for a while: sessions rebuilt every few minutes with
@@ -164,13 +167,17 @@ it, or set 0.
 
 Every match meribets lists that has not started yet, from its own pre-match lists - football's
 (`/pc/AD009/6046`) and every other sport's (`/pc/AD009/0`), merged as the site's pages merge them - with
-the sport names of `/pc/AD017/1`. However often it is read, the proxy asks the site for each list at
-most once a minute: they are cached 60 s, and served up to 10 minutes old while the site is unavailable
-(longer during a 403/429 pause, `PAUSE_STALE_MAX_MIN`). The filters pick from them. Should the site
-answer football's list with no list (as it might while it offers no football), the other sports still
-come.
+the names the site shows: sports (`/pc/AD017/1`), countries (`/pc/AD018/1`, else the country list
+`/pc/AD023`), leagues (`/pc/AD019/1`, else the list's own league name) and teams (`/pc/AD020/1`, else
+the list's own team names). However often it is read, the proxy asks the site for each list at most
+once a minute and for the names once an hour (the site itself reloads them hourly and daily): the
+lists are cached 60 s and served up to 10 minutes old while the site is unavailable, the names up to
+24 hours (longer during a 403/429 pause, `PAUSE_STALE_MAX_MIN`). The filters pick from them. Should
+the site answer football's list with no list (as it might while it offers no football), the other
+sports still come; should a name list fail, the matches come with the names the lists themselves carry.
 
 ```bash
+curl -s "127.0.0.1:8080/api/matches"                         # every upcoming match
 curl -s "127.0.0.1:8080/api/matches?sport=6046&limit=50"     # the next 50 football matches
 curl -s "127.0.0.1:8080/api/matches?from=2026-12-13T00:00:00Z&to=2026-12-14T00:00:00Z"   # kicking off on 13 Dec (UTC)
 ```
@@ -179,24 +186,48 @@ curl -s "127.0.0.1:8080/api/matches?from=2026-12-13T00:00:00Z&to=2026-12-14T00:0
 { "updatedAt": "2026-12-12T18:30:08.000Z", "total": 1, "offset": 0, "more": false,
   "sports": [ { "id": 6046, "name": "Football", "matches": 1 } ],
   "matches": [ { "id": 31447631, "sportId": 6046, "sport": "Football", "leagueId": 564, "league": "EFL Cup",
-                 "countryId": 97257, "home": "Manchester City", "away": "Bradford City",
-                 "kickoff": "2026-12-12T19:00:00.000Z" } ] }
+                 "countryId": 97257, "country": "England", "homeId": 3101, "home": "Manchester City",
+                 "awayId": 3102, "away": "Bradford City", "kickoff": "2026-12-12T19:00:00.000Z" } ] }
 ```
 
-- By kickoff, then id. `sport=`, `league=`, `country=` take ids (football 6046): `sports` in the
-  answer lists every sport in the time range with its id and number of matches. `from=` / `to=` are
-  kickoff times, ISO 8601 or epoch milliseconds. `limit=` 1-5000 (default 500), `offset=` to page on
-  while `more` is true.
+- By kickoff, then id. Every match comes unless `limit=` (1-10000) asks for fewer; `offset=` pages on
+  while `more` is true. (Before, the default was 500 and the most 5000.) `sport=`, `league=`, `country=`
+  take ids (football 6046): `sports` in the answer lists every sport in the time range with its id and
+  number of matches, and `GET /api/leagues` (below) every league and country. `from=` / `to=` are
+  kickoff times, ISO 8601 or epoch milliseconds.
 - `updatedAt`: when the lists came from the site (the older one's time). `X-Cache` says whether this
   answer asked the site (`MISS`) or reused its answers (`HIT`; `STALE` with `X-Stale-Reason` while the
   site is unavailable); `&fresh=1` asks again. The lists as the site sent them:
-  `/api/fetch?endpoint=/pc/AD009/6046` and `/api/fetch?endpoint=/pc/AD009/0` (same cache).
-- Only what is known of the lists' codes is served: no country names (`countryId` only). Outrights
-  ("World Cup 2027") are left out, and so are matches the lists already show as started. The same lists
-  also give `/api/results` the names of these matches for when they end.
+  `/api/fetch?endpoint=/pc/AD009/6046` and `/api/fetch?endpoint=/pc/AD009/0` (same cache); the name
+  lists likewise (`/pc/AD019/1`, ...).
+- `country` is `null` where the site names no country for the id; `homeId`/`awayId` are the site's team
+  ids. Outrights ("World Cup 2027") are left out, and so are matches the lists already show as started.
 - `&odds=1` adds each match's main odds, as `GET /api/odds` gives them (below): `markets` on every
   match (`[]` when the site has no prices for it) and `oddsUpdatedAt`; `limit=` is then 1-50, default 20.
-- `MATCHES_ENABLED=off` turns it off (`404`); on by default only for meribets.
+- `MATCHES_ENABLED=off` turns it off (`404`), and `/api/leagues` with it; on by default only for meribets.
+
+### Leagues: GET /api/leagues
+
+The leagues that have upcoming matches, from the same cached lists and names as `/api/matches`, by
+sport, then country, then league name - each with how many matches it has and when the next kicks off.
+
+```bash
+curl -s "127.0.0.1:8080/api/leagues"                     # leagues with upcoming matches
+curl -s "127.0.0.1:8080/api/leagues?sport=6046&country=97257"   # England's football leagues
+curl -s "127.0.0.1:8080/api/leagues?all=1"               # and every other league the site knows
+```
+
+```json
+{ "updatedAt": "2026-12-12T18:30:08.000Z", "total": 1,
+  "leagues": [ { "id": 564, "name": "EFL Cup", "sportId": 6046, "sport": "Football", "countryId": 97257,
+                 "country": "England", "matches": 4, "nextKickoff": "2026-12-12T19:00:00.000Z" } ] }
+```
+
+- `sport=` and `country=` take ids. `all=1` adds every league of the site's catalogue (`/pc/AD024`,
+  each league once) that has no upcoming match, after the others, with `matches: 0` - the site does
+  not say which sport or country those belong to (`null`), so with `sport=` or `country=` they are
+  left out.
+- `updatedAt` and `X-Cache` as for `/api/matches`; `&fresh=1` asks for the match lists again.
 
 ### Odds: GET /api/odds
 
@@ -253,10 +284,20 @@ gave for a match on 12 Dec 2026:
 
 meribets publishes no results, but a match that ends comes over the session page's socket once or
 twice with its final score (`ReceiveEventUpdates`, state 3, period `FT`) - then never again: 21 ended
-in five minutes of `/sport/live` on 12 Dec 2026. The proxy keeps each one as it comes, with the names
-from the match lists the page itself loads, for `RESULTS_KEEP_HOURS` (48, from kickoff) in
-`RESULTS_FILE` (`.proxy-state/results.json`), so a restart loses none already seen. Matches that end
-while no session page is up - during a restart or a rebuild - are missed.
+in five minutes of `/sport/live` on 12 Dec 2026. The proxy keeps each one as it comes for
+`RESULTS_KEEP_HOURS` (48, from kickoff) in `RESULTS_FILE` (`.proxy-state/results.json`), so a restart
+loses none already seen.
+
+**There is no history.** The site keeps no results to ask for later: a result exists only if the match
+ends while mr-r is running. Matches that ended before it started, or while no session page was up -
+during a restart or a rebuild - are never known.
+
+Who played comes from the site's match lists. So that every match has its names when it ends, not
+only those of the pages the session page shows, the proxy reads both pre-match lists, the live list
+and the name lists every `RESULTS_REFRESH_MINUTES` (5, with ±20% jitter; never two reads at once; the
+first once a session page is up), through the same cache as `/api/matches` - so it adds at most one
+call per list and minute, and none while the 403/429 gate is closed. `RESULTS_REFRESH_MINUTES=0`
+turns it off: results then get the names of the lists the session pages and `/api/matches` load.
 
 ```bash
 curl -s "127.0.0.1:8080/api/results"                     # every result kept, oldest first
@@ -266,7 +307,8 @@ curl -s "127.0.0.1:8080/api/results?since=57&sport=6046"  # football results tha
 ```json
 { "next": 61, "reset": false, "more": false, "lastUpdateAt": "2026-12-12T17:02:11.000Z",
   "results": [ { "id": 31878897, "sportId": 6046, "sport": "Football", "leagueId": 1913, "league": "Serie C",
-                 "countryId": 97117, "home": "Foggia", "away": "Team Altamura", "kickoff": "2026-12-12T16:00:00.000Z",
+                 "countryId": 97117, "country": "Italy", "homeId": 3875, "home": "Foggia", "awayId": 300773,
+                 "away": "Team Altamura", "kickoff": "2026-12-12T16:00:00.000Z",
                  "score": "3:3", "detail": "3:3 (1H 2:2, 2H 1:1, PEN 0:0)", "periods": { "1H": "2:2", "2H": "1:1", "PEN": "0:0" },
                  "period": "FT", "finishedAt": "2026-12-12T17:55:40.000Z", "corrections": 0, "messages": 2,
                  "seq": 61, "updatedAt": "2026-12-12T17:55:40.000Z" } ] }
@@ -280,9 +322,13 @@ curl -s "127.0.0.1:8080/api/results?since=57&sport=6046"  # football results tha
   `1Q`..); in football `PEN` appeared as `PEN 0:0` on matches without a shootout and once as `PEN 2:0`
   where the halves add up to the score - whether `score` ever includes extra time or a shootout is not
   known yet: check a few against another source before settling on it alone.
+- `country`, `league`, `home` and `away` are the names the site shows, as in `/api/matches`, from the
+  name lists the refresher last read (the match lists' own names where those have none). Results saved
+  by earlier versions load as they are, with `homeId`/`awayId` `null`.
 - `sport=` filters by sport id (football 6046); `limit=` 1-5000 (default 500). Reading makes no
   upstream call. `GET /health` shows the counts under `results` (`lastUpdateAt`: the last live update
-  the socket brought - old means the page sees no matches).
+  the socket brought - old means the page sees no matches; `knownEvents`: matches whose names are
+  known; `refresher`: its runs, the lists it last read and its last error).
 
 ### Data over a WebSocket: GET /api/ws/messages
 
@@ -513,7 +559,8 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 |---|---|
 | `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
 | `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
-| `GET /api/matches?sport=<id>&from=<time>&to=<time>&odds=1` | Upcoming matches by kickoff, with sport, league and team names, and with `odds=1` their main odds ("Upcoming matches" above) |
+| `GET /api/matches?sport=<id>&from=<time>&to=<time>&odds=1` | Every upcoming match by kickoff, with sport, country, league and team names, and with `odds=1` their main odds ("Upcoming matches" above) |
+| `GET /api/leagues?sport=<id>&country=<id>&all=1` | The leagues with upcoming matches and their counts; `all=1` every league the site knows ("Leagues" above) |
 | `GET /api/odds?ids=<id>,<id>` / `GET /api/odds/<id>` | The main odds of up to 50 matches / every market of one ("Odds" above) |
 | `GET /api/results?since=<next>&sport=<id>` | Finished matches with their final scores, as the session pages saw them end ("Finished matches" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
@@ -658,8 +705,8 @@ down. pissbett1 had refused nothing by then; these defaults keep a spell from tu
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
 node test.js --mock     # everything against a fake meribets.com on 127.0.0.1:9911, no live network calls
-                        # (~5 min; also ports 18300-18327 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
-node test.js --mock --only feed   # one mock scenario: feed, websocket, backoff, pool, persistence, discovery...
+                        # (~5 min; also ports 18300-18331 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+node test.js --mock --only feed   # one mock scenario: feed, websocket, upcoming, leagues, refresher, odds, backoff...
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
 node test.js --quick    # live, without the pacing checks

@@ -21,7 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
     FEED_LEAGUES, FEED_MATCHES, MERIBETS_API_PATH, MERIBETS_FOOTBALL, MERIBETS_FOOTBALL_MATCHES, MERIBETS_LIVE_MATCH, MERIBETS_ODDS_BATCH,
-    MERIBETS_OTHER_MATCHES, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
+    MERIBETS_OTHER_MATCHES, MERIBETS_TEAM, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
 } from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
@@ -629,7 +629,10 @@ async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
     console.log("\n===== mock: upcoming matches from meribets' pre-match lists, football's and the rest (GET /api/matches) =====");
     const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
     const proxy = launch('matches', ports.instances[7], {
-        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'on', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+        // The results refresher off: these checks see the lists asked for by /api/matches first, and results.js reading them
+        // from the page's own answers (mockResultsRefresher checks the refresher).
+        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0',
+        REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (MATCHES_ENABLED=on, TARGET_API_BASE at the mock meribets API)')) return proxy.kill();
@@ -687,6 +690,147 @@ async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
     upstream.setMeribetsFootball(true);
     const back = await c.get('/api/matches?fresh=1');
     check(back.status === 200 && back.body?.total === total, `football offered again -> ${back.body?.total} matches (expected ${total})`);
+    proxy.kill();
+}
+
+async function mockLeagues({ upstream, launch, direct, ports }) {
+    console.log("\n===== mock: leagues and every upcoming match with country, league and team names (GET /api/leagues, /api/matches) =====");
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    const proxy = launch('leagues', ports.instances[9], {
+        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'off', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (MATCHES_ENABLED=on, TARGET_API_BASE at the mock meribets API)')) return proxy.kill();
+    const nameLists = ['/pc/AD017/1', '/pc/AD018/1', '/pc/AD019/1', '/pc/AD020/1', '/pc/AD023', '/pc/AD024'];
+    // Counted from now: the mock's counters are shared by every scenario of a run.
+    const before = Object.fromEntries(nameLists.map((p) => [p, upstream.hits(`${MERIBETS_API_PATH}${p}`)]));
+    const hits = (endpoint) => upstream.hits(`${MERIBETS_API_PATH}${endpoint}`) - before[endpoint];
+    const total = MERIBETS_FOOTBALL_MATCHES + MERIBETS_OTHER_MATCHES;
+    const row = (l) => `${l.id} ${l.name} (${l.sport ?? '-'}, ${l.country ?? '-'}) ${l.matches}`;
+
+    section('leagues with upcoming matches: counts, by sport, then country, then name; the site\'s league and country names');
+    const leagues = await c.get('/api/leagues');
+    const expected = [
+        '564 EFL Cup (Football, England) 7', '565 League 565 (Football, England) 7', '566 League 566 (Football, England) 6',
+        '1421 League 1421 (Volleyball, Austria) 10',
+    ];
+    check(leagues.status === 200 && leagues.body?.total === 4 && JSON.stringify(leagues.body.leagues.map(row)) === JSON.stringify(expected),
+        `/api/leagues -> ${leagues.status}, ${leagues.body?.total} leagues: ${JSON.stringify(leagues.body?.leagues?.map(row))}`);
+    const efl = leagues.body?.leagues?.[0];
+    check(efl?.sportId === MERIBETS_FOOTBALL && efl.countryId === 97257 && typeof efl.nextKickoff === 'string'
+        && leagues.body.leagues.reduce((n, l) => n + l.matches, 0) === total,
+    `counts add up to every upcoming match (${leagues.body?.leagues?.reduce((n, l) => n + l.matches, 0)} of ${total}: no outright, no started match); next kickoff ${efl?.nextKickoff}`);
+    check(Boolean(leagues.cache) && typeof leagues.body?.updatedAt === 'string', `X-Cache ${leagues.cache}, updatedAt ${leagues.body?.updatedAt}`);
+    check(nameLists.every((p) => hits(p) === 1), `each name list asked for once: ${nameLists.map((p) => `${p} ${hits(p)}`).join(', ')}`);
+
+    section('filters, and all=1: every league of the site\'s catalogue');
+    const ids = async (query) => (await c.json(`/api/leagues${query}`)).leagues?.map((l) => l.id);
+    check(JSON.stringify(await ids('?sport=154830')) === '[1421]', '?sport=154830 -> volleyball\'s league only');
+    check(JSON.stringify(await ids('?country=97257')) === '[564,565,566]', '?country=97257 -> England\'s three');
+    check(JSON.stringify(await ids(`?sport=${MERIBETS_FOOTBALL}&country=9722`)) === '[]', `?sport=${MERIBETS_FOOTBALL}&country=9722 -> none`);
+    const all = await c.get('/api/leagues?all=1');
+    const laLiga = all.body?.leagues?.at(-1);
+    check(all.status === 200 && all.body?.total === 5 && JSON.stringify(all.body.leagues.map((l) => l.id)) === '[564,565,566,1421,545]'
+        && laLiga?.name === 'La Liga' && laLiga.matches === 0 && laLiga.sport === null && laLiga.country === null && laLiga.nextKickoff === null,
+    `?all=1 -> ${all.body?.total} leagues (a catalogue league listed twice comes once), the one without matches last: ${laLiga && row(laLiga)}`);
+    check(JSON.stringify(await ids(`?all=1&sport=${MERIBETS_FOOTBALL}`)) === '[564,565,566]', '?all=1 with a sport: no league of unknown sport');
+    check(nameLists.every((p) => hits(p) === 1), 'the name lists came from the cache since');
+    for (const bad of ['?sport=football', '?country=0', '?all=yes']) {
+        const r = await c.get(`/api/leagues${bad}`);
+        check(r.status === 400, `/api/leagues${bad} -> ${r.status} (expected 400)`);
+    }
+
+    section('every upcoming match by default, with its country and the site\'s league and team names');
+    const matches = await c.get('/api/matches');
+    const m0 = matches.body?.matches?.find((m) => m.id === 31_000_000);
+    check(matches.status === 200 && matches.body?.total === total && matches.body.matches.length === total && matches.body.more === false,
+        `/api/matches -> ${matches.status}, ${matches.body?.matches?.length} of ${matches.body?.total} matches, no limit asked`);
+    check(matches.body?.matches?.every((m) => m.country === (m.sportId === MERIBETS_FOOTBALL ? 'England' : 'Austria')),
+        `every match has its country (${[...new Set(matches.body?.matches?.map((m) => m.country))].join(', ')})`);
+    check(m0?.league === 'EFL Cup' && m0.home === 'Arsenal' && m0.away === 'Chelsea' && m0.homeId === MERIBETS_TEAM && m0.awayId === MERIBETS_TEAM + 1
+        && m0.country === 'England' && m0.sport === 'Football',
+    `display names: ${m0?.home} (${m0?.homeId}) v ${m0?.away} (${m0?.awayId}), ${m0?.league}, ${m0?.country}`);
+    const m5 = matches.body?.matches?.find((m) => m.id === 31_000_005);
+    check(m5?.home === 'Home 5' && m5.league === 'League 566', `teams and leagues without a display name keep the list's own: ${m5?.home}, ${m5?.league}`);
+    const capped = await c.get('/api/matches?limit=10000');
+    const over = await c.get('/api/matches?limit=10001');
+    check(capped.status === 200 && capped.body?.matches?.length === total && over.status === 400,
+        `?limit=10000 -> ${capped.status}, ?limit=10001 -> ${over.status} (expected 400)`);
+    const off = launch('leagues-off', ports.instances[10], { ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'off', RESULTS_ENABLED: 'off' });
+    const offClient = client(off.url);
+    let offAnswer = null;
+    for (const giveUpAt = Date.now() + 15_000; Date.now() < giveUpAt && !offAnswer; await sleep(250)) offAnswer = await offClient.get('/api/leagues').catch(() => null);
+    check(offAnswer?.status === 404, `MATCHES_ENABLED=off -> /api/leagues ${offAnswer?.status} (expected 404)`);
+    off.kill();
+    await off.exited;
+    proxy.kill();
+}
+
+async function mockResultsRefresher({ upstream, launch, direct, ports }) {
+    console.log('\n===== mock: the results refresher reads every match list, so results get their names (GET /api/results) =====');
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    // Counted from before the start: the mock's counters are shared by every scenario of a run.
+    const counted = [`/pc/AD009/${MERIBETS_FOOTBALL}`, '/pc/AD009/0', '/pc/AD020/1', '/pc/AD023'];
+    const before = Object.fromEntries(counted.map((p) => [p, upstream.hits(`${MERIBETS_API_PATH}${p}`)]));
+    const formsBefore = upstream.state.forms.length;
+    // Matches and odds off: nothing but the refresher asks for the lists. Every 3 s (±20%) instead of every 5 minutes.
+    const proxy = launch('results-refresher', ports.instances[10], {
+        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'off', ODDS_ENABLED: 'off', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0.05',
+        REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (RESULTS_ENABLED=on, RESULTS_REFRESH_MINUTES=0.05)')) return proxy.kill();
+    const hits = (endpoint) => upstream.hits(`${MERIBETS_API_PATH}${endpoint}`) - before[endpoint];
+    const total = MERIBETS_FOOTBALL_MATCHES + MERIBETS_OTHER_MATCHES;
+    const waitFor = async (what, ms = 20_000) => {
+        let last;
+        for (const giveUpAt = Date.now() + ms; Date.now() < giveUpAt; await sleep(250)) {
+            last = await c.json('/health');
+            if (what(last)) break;
+        }
+        return last;
+    };
+
+    section('its first run, once the session page is up: the pre-match lists, the live list (POSTed) and the names');
+    let health = await waitFor((h) => h.results?.refresher?.runs >= 1);
+    const first = health.results?.refresher;
+    check(first?.runs >= 1 && first.lists === 3 && first.lastError === null && first.everyMin === 0.05,
+        `/health results.refresher: ${first?.runs} run(s), ${first?.lists} lists read, every ${first?.everyMin} min, last error ${JSON.stringify(first?.lastError)}`);
+    check(health.results?.knownEvents === total + 2,
+        `results.js knows ${health.results?.knownEvents} events (expected ${total + 2}: every upcoming match, the started one and the live one)`);
+    check(hits(`/pc/AD009/${MERIBETS_FOOTBALL}`) >= 1 && hits('/pc/AD009/0') >= 1 && upstream.state.forms.slice(formsBefore).some((f) => f.path === '/lc/AD009' && f.form === '')
+        && hits('/pc/AD020/1') === 1 && hits('/pc/AD023') === 1, 'asked for both pre-match lists, the live list (empty form, answered encrypted) and the name lists');
+    const matchesOff = await c.get('/api/matches');
+    check(matchesOff.status === 404, `with MATCHES_ENABLED=off too (/api/matches -> ${matchesOff.status})`);
+
+    section('a match that ends gets its country, league and team names as the site shows them');
+    const finished = (id, score, detail) => ({ AA: id, AB: score, AD: detail, AE: '90', AF: 'FT', AH: false, AI: 3 });
+    upstream.sendSocketText(`${JSON.stringify({
+        type: 1, target: 'ReceiveEventUpdates', arguments: [[finished(31_000_000, '2:1', '2:1 (1H 1:0, 2H 1:1)'), finished(MERIBETS_LIVE_MATCH, '0:0', '0:0')], false],
+    })}\x1e`);
+    let page;
+    for (const giveUpAt = Date.now() + 10_000; Date.now() < giveUpAt; await sleep(250)) {
+        page = await c.json('/api/results');
+        if (page.results?.length >= 2) break;
+    }
+    const r0 = page?.results?.find((r) => r.id === 31_000_000);
+    const live = page?.results?.find((r) => r.id === MERIBETS_LIVE_MATCH);
+    check(r0?.home === 'Arsenal' && r0.away === 'Chelsea' && r0.homeId === MERIBETS_TEAM && r0.league === 'EFL Cup' && r0.country === 'England'
+        && r0.sport === 'Football' && r0.score === '2:1' && r0.periods?.['2H'] === '1:1',
+    `/api/results: ${r0?.home} v ${r0?.away} ${r0?.score}, ${r0?.league}, ${r0?.country}, ${r0?.sport}`);
+    check(live?.home === 'Live Home' && live.away === 'Live Away' && live.country === 'England' && live.league === 'EFL Cup',
+        `a match only the live list had: ${live?.home} v ${live?.away}, ${live?.league}, ${live?.country}`);
+
+    section('later runs: jittered, one at a time, through the cache');
+    const listsAsked = hits('/pc/AD009/0');
+    health = await waitFor((h) => h.results?.refresher?.runs >= first.runs + 2, 15_000);
+    const later = health.results?.refresher;
+    check(later?.runs >= first.runs + 2 && Date.parse(health.results.lastListAt) > Date.parse(first.lastRunAt) - 1000 && later.running === false,
+        `${later?.runs} runs so far, lists last taken in at ${health.results?.lastListAt}`);
+    check(hits('/pc/AD009/0') <= listsAsked + 1, `the lists came mostly from the cache (kept a minute): asked ${hits('/pc/AD009/0')} time(s) in all`);
+    check(hits('/pc/AD020/1') === 1, `the team names (kept an hour) were asked for once (${hits('/pc/AD020/1')})`);
+    check(/\[results\] the site's match and name lists are read every 0\.05 min/.test(proxy.log()), 'the startup log names the refresher');
+    check(!/could not read \/lc\/AD009/.test(proxy.log()), "the page's own copy of the encrypted live list was left to the refresher, without a warning");
     proxy.kill();
 }
 
@@ -1033,7 +1177,7 @@ async function runMock() {
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28, base + 29],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28, base + 29, base + 30, base + 31],
     };
     console.log(`Mock run: fake meribets.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
@@ -1055,8 +1199,8 @@ async function runMock() {
     const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
-        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockOdds, mockBackoff, mockProxyPool,
-            mockPersistence, mockDiscovery])
+        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockOdds, mockLeagues, mockResultsRefresher,
+            mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {

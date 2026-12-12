@@ -16,7 +16,10 @@ import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 import { ResultsBook, resultsSourceOf } from './results.js';
-import { EVENT_PREMATCH, MATCH_LIST_PATHS, SPORT_NAMES_PATH, listEvent, listEvents, mergeLists, sportNamesOf, upcomingMatches } from './matches.js';
+import {
+    COUNTRIES_PATH, COUNTRY_NAMES_PATH, EVENT_PREMATCH, LEAGUES_PATH, LEAGUE_NAMES_PATH, MATCH_LIST_PATHS, SPORT_NAMES_PATH, TEAM_NAMES_PATH,
+    countriesOf, leagueCatalogue, leaguesOf, listEvent, listEvents, mergeLists, namesOf, upcomingMatches,
+} from './matches.js';
 import {
     ALL_ODDS_PATH, BATCH, FORM_TYPE, KEYS_PATH, LIVE_ALL_ODDS_PATH, LIVE_LIST_PATH, MAIN_ODDS_PATH, MARKET_NAMES_PATH,
     decryptAnswer, eventMarkets, formEncode, marketNamesOf, oddsByEvent, parseKeys, requestBody,
@@ -151,6 +154,7 @@ let cookieTimer = null;
 const RESULTS_SAVE_MS = 30_000;
 let resultsTimer = null;
 let feedTimer = null;
+let refreshTimer = null;
 let orphanSweep = Promise.resolve(); // browsers launch only after leftover Chrome processes are gone
 
 // ---------------------------------------------------------------------------
@@ -482,6 +486,9 @@ function takeForResults(res) {
     if (!pathname || !resultsSourceOf(pathname)) return;
     if (process.env.DEBUG_RESULTS) log(`[results] reading ${res.request().method()} ${pathname}`);
     res.text().then((body) => {
+        // An encrypted answer (the live list POSTed by the proxy itself, X-Type: Encrypted) is not read here: the results
+        // refresher hands it over decrypted (refreshResults).
+        if (!/^\s*[{[]/.test(body)) return;
         const took = results.takeApi(pathname, JSON.parse(body));
         if (process.env.DEBUG_RESULTS) log(`[results] ${pathname}: ${body.length} bytes, taken ${took}, ${results.events.size} events`);
     }).catch((err) => {
@@ -1457,17 +1464,23 @@ const CACHE_RULES = [
     // The sports endpoint. Placeholder until `node scripts/discover.js` has shown which one it is: set
     // CACHE_SPORTS_PREFIX (and CACHE_SPORTS_TTL_MS / CACHE_SPORTS_STALE_MS) in proxy.env. Off while the prefix is empty.
     { prefix: config.CACHE_SPORTS_PREFIX, ttlMs: config.CACHE_SPORTS_TTL_MS, staleMs: config.CACHE_SPORTS_STALE_MS },
-    // meribets' match lists and sport names, which GET /api/matches reads (matches.js) - and /api/fetch with them.
-    ...(config.MATCHES_ENABLED || config.ODDS_ENABLED ? [{ prefix: '/pc/AD009/', ttlMs: 60_000, staleMs: 10 * 60_000 }] : []),
-    ...(config.MATCHES_ENABLED ? [{ prefix: '/pc/AD017/', ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 }] : []),
+    // meribets' match lists and name lists (sports, countries, leagues, teams, the country list and the league catalogue),
+    // which GET /api/matches, GET /api/leagues and the results refresher read (matches.js) - and /api/fetch with them. The
+    // site itself reloads league names hourly and country names daily.
+    ...(config.MATCHES_ENABLED || config.ODDS_ENABLED || config.RESULTS_ENABLED ? [{ prefix: '/pc/AD009/', ttlMs: 60_000, staleMs: 10 * 60_000 }] : []),
+    ...(config.MATCHES_ENABLED || config.RESULTS_ENABLED ? [
+        SPORT_NAMES_PATH, COUNTRY_NAMES_PATH, LEAGUE_NAMES_PATH, TEAM_NAMES_PATH, COUNTRIES_PATH, LEAGUES_PATH,
+    ].map((path) => ({ prefix: path.replace(/\/\d+$/, '/'), ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 })) : []), // /pc/AD017/1 -> /pc/AD017/
     // ...and what GET /api/odds asks for (odds.js): prices - each form POSTed cached on its own - the live list, market
-    // names, and the key the POSTs are encrypted with.
+    // names, and the key the POSTs are encrypted with. The results refresher reads the live list too.
     ...(config.ODDS_ENABLED ? [
         { prefix: MAIN_ODDS_PATH, ttlMs: 30_000, staleMs: 5 * 60_000 },
         { prefix: ALL_ODDS_PATH, ttlMs: 30_000, staleMs: 5 * 60_000 },
         { prefix: `${LIVE_ALL_ODDS_PATH}/`, ttlMs: 5_000, staleMs: 30_000 },
-        { prefix: LIVE_LIST_PATH, ttlMs: 10_000, staleMs: 60_000 },
         { prefix: MARKET_NAMES_PATH.replace(/[^/]*$/, ''), ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
+    ] : []),
+    ...(config.ODDS_ENABLED || config.RESULTS_ENABLED ? [
+        { prefix: LIVE_LIST_PATH, ttlMs: 10_000, staleMs: 60_000 },
         { prefix: KEYS_PATH, ttlMs: 60 * 60_000, staleMs: 24 * 60 * 60_000 },
     ] : []),
     // Rules for further endpoints go here. TTLs by how fast the data changes, as used for the previous target:
@@ -1713,7 +1726,14 @@ app.get('/health', (req, res) => {
             websocket: s ? { ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now) } : null,
         },
         feed: { ...feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }), pageSpeaksIt: s ? feedReady(s) : null },
-        results: results.snapshot({ enabled: config.RESULTS_ENABLED }),
+        results: {
+            ...results.snapshot({ enabled: config.RESULTS_ENABLED }),
+            refresher: config.RESULTS_ENABLED && config.RESULTS_REFRESH_MS ? {
+                everyMin: config.RESULTS_REFRESH_MS / 60_000, runs: refresher.runs, running: refresher.running, lists: refresher.lists,
+                lastRunAt: iso(refresher.lastRunAt), lastOkAt: iso(refresher.lastOkAt), nextAt: iso(refresher.nextAt),
+                lastError: refresher.lastError && { ...refresher.lastError, at: iso(refresher.lastError.at) },
+            } : null,
+        },
         upstream: {
             circuit: breaker.state,
             failuresInARow: breaker.failures,
@@ -1966,7 +1986,9 @@ app.get('/api/ws/messages', async (req, res) => {
 
 // GET /api/results?since=<next>&sport=<id>   -> finished matches the session pages saw end (results.js), oldest change
 // first: { next, reset, more, results }. Pass `next` back as `since` for what changed since; a result comes again when
-// it gets names it was missing or the site corrects its score. Reads what was collected - no upstream call.
+// it gets names it was missing or the site corrects its score. Country, league and team names as the site shows them,
+// from the name lists the results refresher (or /api/matches, /api/leagues) last read. Reads what was collected - no
+// upstream call.
 app.get('/api/results', (req, res) => {
     const since = intParam(req.query.since, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
     const limit = intParam(req.query.limit, { min: 1, max: 5000, fallback: 500 });
@@ -1975,7 +1997,7 @@ app.get('/api/results', (req, res) => {
         return res.status(400).json({ error: 'since must be a whole number (next of the previous answer), sport a sport id (football: 6046), limit 1-5000' });
     }
     if (!config.RESULTS_ENABLED) return res.status(404).json({ error: 'results are off (RESULTS_ENABLED=off)' });
-    const page = results.read({ since, limit, sportId });
+    const page = results.read({ since, limit, sportId, names: latestNames });
     res.json({ ...page, lastUpdateAt: iso(results.lastUpdateAt) });
 });
 
@@ -2015,10 +2037,92 @@ function sendCacheHeaders(res, info) {
 /** The site's pre-match lists (football's, then every other sport's: matches.js), through the cache, in that order. */
 const prematchLists = ({ fresh = false, deadline }) => Promise.all(MATCH_LIST_PATHS.map((path) => cachedApi(resolveApiUrl(path), { fresh, deadline })));
 
+// The site's name lists (matches.js): what each one is read into, once per cached copy - the team names are 157 KB.
+const NAME_LISTS = [
+    { key: 'sports', path: SPORT_NAMES_PATH, read: namesOf },
+    { key: 'countryNames', path: COUNTRY_NAMES_PATH, read: namesOf },
+    { key: 'leagues', path: LEAGUE_NAMES_PATH, read: namesOf },
+    { key: 'teams', path: TEAM_NAMES_PATH, read: namesOf },
+    { key: 'countryList', path: COUNTRIES_PATH, read: (body) => body },
+    { key: 'catalogue', path: LEAGUES_PATH, read: leagueCatalogue },
+];
+const nameListOf = new WeakMap(); // cache entry of a name list -> what it was read into
+// The names last read, for GET /api/results (which asks the site for nothing): the refresher reads them every
+// RESULTS_REFRESH_MINUTES, /api/matches and /api/leagues whenever they are asked.
+let latestNames = {};
+
+/**
+ * The site's names, through the cache (each list kept an hour, CACHE_RULES): { sports, countries, leagues, teams,
+ * catalogue } - Maps, as matches.js namedEvent and leaguesOf take them. Sport names the session pages taught results.js
+ * stand in for missing ones. A list the site does not give (upstream trouble, an answer that is no list) is logged and
+ * stands in with what it gave last (empty if never): names are a nicety, never a reason to fail.
+ */
+async function siteNames(deadline) {
+    const answers = await Promise.allSettled(NAME_LISTS.map(({ path }) => cachedApi(resolveApiUrl(path), { deadline })));
+    const lists = {};
+    NAME_LISTS.forEach(({ key, path, read }, i) => {
+        const answer = answers[i];
+        try {
+            if (answer.status === 'rejected') throw answer.reason;
+            if (!nameListOf.has(answer.value.entry)) nameListOf.set(answer.value.entry, read(entryJson(answer.value.entry)));
+            lists[key] = nameListOf.get(answer.value.entry);
+        } catch (err) {
+            logEvery(10 * 60_000, `names-${path}`, logWarn, `[names] no names from ${path}: ${err.message}`);
+            lists[key] = null;
+        }
+    });
+    const countries = lists.countryList || lists.countryNames ? countriesOf(lists.countryList, null) : latestNames.countries ?? new Map();
+    for (const [id, name] of lists.countryNames ?? []) countries.set(id, name); // AD018's display names win
+    const names = {
+        sports: new Map([...results.sports, ...(lists.sports ?? latestNames.sports ?? [])]),
+        countries,
+        leagues: lists.leagues ?? latestNames.leagues ?? new Map(),
+        teams: lists.teams ?? latestNames.teams ?? new Map(),
+        catalogue: lists.catalogue ?? latestNames.catalogue ?? new Map(),
+    };
+    latestNames = names;
+    return names;
+}
+
+/** The pre-match lists merged (matches.js mergeLists): { merged, list } - `list` for the cache headers (combined). */
+async function mergedPrematch({ fresh, deadline }) {
+    const lists = await prematchLists({ fresh, deadline });
+    try {
+        return { merged: mergeLists(lists.map((answer) => entryJson(answer.entry))), list: combined(lists) };
+    } catch (err) {
+        throw new HttpError(502, `${err.message} - the site's lists: ${MATCH_LIST_PATHS.map((path) => `/api/fetch?endpoint=${path}`).join(', ')}`);
+    }
+}
+
+// GET /api/leagues?sport=<id>&country=<id>&all=1   -> the leagues with upcoming matches (matches.js leaguesOf):
+// { updatedAt, total, leagues: [{ id, name, sportId, sport, countryId, country, matches, nextKickoff }] }, by sport,
+// then country, then league name. From the same cached lists as /api/matches, with the site's league and country
+// names. &all=1 adds every other league the site knows (its league catalogue, /pc/AD024) with matches 0 - which sport
+// and country they belong to the site does not say (null), so a sport or country asked for leaves them out.
+app.get('/api/leagues', async (req, res) => {
+    if (!config.MATCHES_ENABLED) return res.status(404).json({ error: 'upcoming matches and leagues are off (MATCHES_ENABLED=off)' });
+    const [sportId, countryId] = ['sport', 'country'].map((name) => intParam(req.query[name], { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null }));
+    const all = flagParam(req.query.all);
+    if ([sportId, countryId].some(Number.isNaN) || all === null) {
+        return res.status(400).json({ error: 'sport and country must be ids (football: 6046), all 1 or 0' });
+    }
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    try {
+        const names = siteNames(deadline);
+        const { merged, list } = await mergedPrematch({ fresh: wantsFresh(req), deadline });
+        const leagues = leaguesOf(merged, await names, { all, sportId, countryId });
+        sendCacheHeaders(res, list);
+        res.json({ updatedAt: iso(list.storedAt), total: leagues.length, leagues });
+    } catch (err) {
+        sendError(res, err);
+    }
+});
+
 // GET /api/matches?sport=<id>&league=<id>&country=<id>&from=<time>&to=<time>&limit=&offset=   -> meribets' upcoming
-// matches (matches.js), by kickoff: { updatedAt, total, offset, more, sports, matches }. The site's two pre-match lists
-// (football's and the rest), each asked for at most once a minute (CACHE_RULES), merged; the filters pick from them.
-// Times: ISO 8601 or epoch milliseconds.
+// matches (matches.js), by kickoff: { updatedAt, total, offset, more, sports, matches }, each with its country and its
+// league and team names as the site shows them. Every match unless a limit is given (limit=1-MAX_MATCHES). The site's
+// two pre-match lists (football's and the rest), each asked for at most once a minute (CACHE_RULES), merged; the
+// filters pick from them. Times: ISO 8601 or epoch milliseconds.
 // &odds=1 adds each match's main markets as GET /api/odds gives them (`markets`, [] without prices; &lines=all for every
 // line, not only the main one) and `oddsUpdatedAt`, for at most MAX_ODDS_MATCHES matches: limit then defaults to 20.
 app.get('/api/matches', async (req, res) => {
@@ -2029,11 +2133,11 @@ app.get('/api/matches', async (req, res) => {
     if (withOdds && !config.ODDS_ENABLED) return oddsOff(res);
     const [sportId, leagueId, countryId] = ['sport', 'league', 'country']
         .map((name) => intParam(req.query[name], { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null }));
-    const limit = intParam(req.query.limit, withOdds ? { min: 1, max: MAX_ODDS_MATCHES, fallback: 20 } : { min: 1, max: 5000, fallback: 500 });
+    const limit = intParam(req.query.limit, withOdds ? { min: 1, max: MAX_ODDS_MATCHES, fallback: 20 } : { min: 1, max: MAX_MATCHES, fallback: Infinity });
     const offset = intParam(req.query.offset, { min: 0, max: 1_000_000, fallback: 0 });
     if ([sportId, leagueId, countryId, limit, offset].some(Number.isNaN)) {
         return res.status(400).json({
-            error: `sport, league and country must be ids (football: 6046), limit 1-${withOdds ? `${MAX_ODDS_MATCHES} with odds=1` : 5000}, offset 0 or more`,
+            error: `sport, league and country must be ids (football: 6046), limit 1-${withOdds ? `${MAX_ODDS_MATCHES} with odds=1` : MAX_MATCHES}, offset 0 or more`,
         });
     }
     const fromMs = timeParam(req.query.from);
@@ -2043,24 +2147,10 @@ app.get('/api/matches', async (req, res) => {
     }
     const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     try {
-        // Sport names are a nicety: without them (upstream trouble) the matches still come, with the names the
-        // session page's own lists taught results.js.
-        const names = cachedApi(resolveApiUrl(SPORT_NAMES_PATH), { deadline }).catch((err) => {
-            logEvery(10 * 60_000, 'matches-sports', logWarn, `[matches] no sport names (${SPORT_NAMES_PATH}): ${err.message}`);
-            return null;
-        });
-        const lists = await prematchLists({ fresh: wantsFresh(req), deadline });
-        const list = combined(lists);
-        const sportNames = new Map(results.sports);
-        const namesAnswer = await names;
-        if (namesAnswer) for (const [id, name] of sportNamesOf(entryJson(namesAnswer.entry))) sportNames.set(id, name);
-        let page;
-        try {
-            const merged = mergeLists(lists.map((answer) => entryJson(answer.entry)));
-            page = upcomingMatches(merged, { sportNames, sportId, leagueId, countryId, fromMs, toMs, limit, offset });
-        } catch (err) {
-            throw new HttpError(502, `${err.message} - the site's lists: ${MATCH_LIST_PATHS.map((path) => `/api/fetch?endpoint=${path}`).join(', ')}`);
-        }
+        // Names are a nicety: without them (upstream trouble) the matches still come, with the list's own names.
+        const names = siteNames(deadline);
+        const { merged, list } = await mergedPrematch({ fresh: wantsFresh(req), deadline });
+        const page = upcomingMatches(merged, { names: await names, sportId, leagueId, countryId, fromMs, toMs, limit, offset });
         let odds = null;
         if (withOdds && page.matches.length) {
             const [answer, names] = await Promise.all([
@@ -2080,10 +2170,78 @@ app.get('/api/matches', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Results refresher: the session page loads only the match lists of the pages it shows, and the proxy's own reads are
+// mostly answered from its cache, which the page never sees. So that every match has its names when it ends, the site's
+// pre-match lists, its live list and its name lists are read every RESULTS_REFRESH_MINUTES (jittered) and handed to
+// results.js - through the cache, so the site gets no more calls than /api/matches would make.
+// ---------------------------------------------------------------------------
+
+const REFRESH_WAIT_MS = 5_000; // how often to look again while no session page is up or the 403/429 gate is closed
+const refresher = { runs: 0, running: false, lastRunAt: 0, lastOkAt: 0, lastError: null, nextAt: 0, lists: 0 };
+
+/** One refresh: the lists' events into results.js, and the names for GET /api/results. Never throws. */
+async function refreshResults() {
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    const sources = [
+        ...MATCH_LIST_PATHS.map((path) => ({ path, read: cachedApi(resolveApiUrl(path), { deadline }) })),
+        // POSTed as the site's live page asks for it, and maybe answered encrypted: fetchApi decrypts it.
+        { path: LIVE_LIST_PATH, read: postToSite(LIVE_LIST_PATH, {}, { deadline }) },
+    ];
+    const names = siteNames(deadline).catch(() => null);
+    const answers = await Promise.allSettled(sources.map((source) => source.read));
+    const failed = [];
+    let taken = 0;
+    answers.forEach((answer, i) => {
+        const { path } = sources[i];
+        try {
+            if (answer.status === 'rejected') throw answer.reason;
+            if (results.takeApi(path, entryJson(answer.value.entry))) taken++;
+            else failed.push(`${path}: no match list`);
+        } catch (err) {
+            failed.push(`${path}: ${err.message}`);
+        }
+    });
+    await names;
+    refresher.runs++;
+    refresher.lastRunAt = Date.now();
+    refresher.lists = taken;
+    // A football list answered with no list (the site offers no football) is no failure while the others came.
+    refresher.lastError = taken ? null : { at: refresher.lastRunAt, message: failed.join('; ') };
+    if (taken) refresher.lastOkAt = refresher.lastRunAt;
+    else logEvery(10 * 60_000, 'results-refresh', logWarn, `[results] refresh read no match list: ${failed.join('; ')}`);
+    if (process.env.DEBUG_RESULTS) log(`[results] refresh: ${taken} lists, ${results.events.size} events known${failed.length ? ` (${failed.join('; ')})` : ''}`);
+}
+
+/** The results refresher: its first run once a session page is up, then every RESULTS_REFRESH_MINUTES ±20%, never two at once. */
+function startResultsRefresher() {
+    if (!config.RESULTS_ENABLED || !config.RESULTS_REFRESH_MS) return;
+    const schedule = (ms) => {
+        if (pool.shuttingDown) return;
+        refresher.nextAt = Date.now() + ms;
+        refreshTimer = setTimeout(tick, ms);
+        refreshTimer.unref();
+    };
+    const tick = async () => {
+        if (!hasLiveSession(primaryRoute()) || !backoff.check().open) return schedule(REFRESH_WAIT_MS);
+        refresher.running = true;
+        try {
+            await refreshResults();
+        } catch (err) {
+            logEvery(10 * 60_000, 'results-refresh-crash', logError, '[results] refresh failed:', err.message);
+        } finally {
+            refresher.running = false;
+        }
+        return schedule(Math.round(config.RESULTS_REFRESH_MS * (0.8 + Math.random() * 0.4)));
+    };
+    schedule(REFRESH_WAIT_MS);
+}
+
+// ---------------------------------------------------------------------------
 // Odds (odds.js): what the site's own pages ask for, its POSTs encrypted the way it encrypts them
 // ---------------------------------------------------------------------------
 
 const MAX_ODDS_MATCHES = 50; // matches one call may ask prices for: five POSTs to the site, paced like any other
+const MAX_MATCHES = 10_000; // the largest ?limit= of GET /api/matches; without one, every match comes
 const oddsOff = (res) => res.status(404).json({ error: 'odds are off (ODDS_ENABLED=off)' });
 /** ?lines=: main or all, `fallback` when absent, null for anything else. */
 const linesParam = (value, fallback) => (value === undefined || value === '' ? fallback : value === 'main' || value === 'all' ? value : null);
@@ -2138,13 +2296,13 @@ async function mainOdds(ids, { deadline, fresh = false }) {
     return { byEvent, ...combined(answers) };
 }
 
-const namesOf = new WeakMap(); // cache entry of MARKET_NAMES_PATH -> Map(market id -> name)
+const marketNamesByEntry = new WeakMap(); // cache entry of MARKET_NAMES_PATH -> Map(market id -> name)
 /** Market names; none (no upstream answer) leaves the names null - the prices come anyway. */
 async function marketNames(deadline) {
     try {
         const { entry } = await cachedApi(resolveApiUrl(MARKET_NAMES_PATH), { deadline });
-        if (!namesOf.has(entry)) namesOf.set(entry, marketNamesOf(entryJson(entry)));
-        return namesOf.get(entry);
+        if (!marketNamesByEntry.has(entry)) marketNamesByEntry.set(entry, marketNamesOf(entryJson(entry)));
+        return marketNamesByEntry.get(entry);
     } catch (err) {
         logEvery(10 * 60_000, 'odds-names', logWarn, `[odds] no market names (${MARKET_NAMES_PATH}): ${err.message}`);
         return new Map();
@@ -2342,6 +2500,7 @@ server = app.listen(PORT, HOST, async (err) => {
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
     log("  GET /api/ws/messages?since=0   (what the session page's WebSockets receive)");
     if (config.MATCHES_ENABLED) log(`  GET /api/matches?sport=6046${config.ODDS_ENABLED ? '&odds=1' : ''}   (upcoming matches${config.ODDS_ENABLED ? ', with their main odds' : ''})`);
+    if (config.MATCHES_ENABLED) log('  GET /api/leagues?sport=6046   (leagues with upcoming matches; &all=1 every league the site knows)');
     if (config.ODDS_ENABLED) log('  GET /api/odds?ids=<id>,<id>   /api/odds/<id>   (main odds of matches, every market of one)');
     if (config.RESULTS_ENABLED) log('  GET /api/results?since=0   (finished matches)');
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
@@ -2372,6 +2531,9 @@ server = app.listen(PORT, HOST, async (err) => {
     if (config.RESULTS_ENABLED) {
         log(`[results] finished matches from the session page's socket, kept ${config.RESULTS_KEEP_MS / 3_600_000}h in `
             + `${relative(config.RESULTS_FILE)}${resultsOnDisk ? ` (${resultsOnDisk.results} read back)` : ''}: GET /api/results?since=0`);
+        log(config.RESULTS_REFRESH_MS
+            ? `[results] the site's match and name lists are read every ${config.RESULTS_REFRESH_MS / 60_000} min (RESULTS_REFRESH_MINUTES), so that results get their names`
+            : '[results] RESULTS_REFRESH_MINUTES=0: results get the names of the lists the session pages and /api/matches load, only');
     }
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;
@@ -2380,6 +2542,7 @@ server = app.listen(PORT, HOST, async (err) => {
     if (PROXY_MODE !== 'direct' && config.PROXY_WARM_ON_START) warmProxies(first);
     startWatchdog();
     startFeed();
+    startResultsRefresher();
     cookieTimer = setInterval(() => saveCookies('periodic save').catch(() => {}), config.COOKIE_SAVE_INTERVAL_MS);
     cookieTimer.unref();
     if (config.RESULTS_ENABLED) {
@@ -2402,6 +2565,7 @@ async function shutdown(reason, code = 0) {
     log(`[${reason}] shutting down`);
     clearTimeout(watchdogTimer);
     clearTimeout(feedTimer);
+    clearTimeout(refreshTimer);
     clearInterval(cookieTimer);
     clearInterval(resultsTimer);
     if (config.RESULTS_ENABLED) saveResults();

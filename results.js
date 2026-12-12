@@ -9,14 +9,18 @@
 // open and AI the event's state (1 pre-match, 2 live, 3 finished). A finished match comes once or twice and then never
 // again (21 ended in 5 minutes of /sport/live, 12 Dec 2026), so they are collected here as they come rather than
 // asked for later. Who played comes from the match lists the page loads ({pc,lc}/AD009: AQ home, AR away, AT league,
-// AB sport, AI kickoff in ms) and sport names from pc/AD017/<language>.
+// AB sport, AF/AG team ids, AI kickoff in ms) and sport names from pc/AD017/<language>. The site keeps no history of
+// results: a match that ends while mr-r is not running is never known.
 //
-// proxy.js feeds this from every session page (their socket messages and their own API answers) and serves it at
-// GET /api/results. Results are kept RESULTS_KEEP_HOURS in RESULTS_FILE, so a restart loses none already seen.
+// proxy.js feeds this from every session page (their socket messages and their own API answers), reads the site's
+// match lists every RESULTS_REFRESH_MINUTES so that every match's names are known before it ends (its own fetches
+// are answered from its cache, which the page never sees), and serves it at GET /api/results - with country, league
+// and team names as the site shows them (matches.js namedEvent), added when read. Results are kept
+// RESULTS_KEEP_HOURS in RESULTS_FILE, so a restart loses none already seen.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { EVENT_FINISHED, listEvent, sportNamesOf } from './matches.js';
+import { EVENT_FINISHED, listEvent, namedEvent, sportNamesOf } from './matches.js';
 
 export { EVENT_FINISHED };
 const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
@@ -163,7 +167,9 @@ export class ResultsBook {
             leagueId: e?.leagueId ?? null,
             league: e?.league ?? null,
             countryId: e?.countryId ?? null,
+            homeId: e?.homeId ?? null,
             home: e?.home ?? null,
+            awayId: e?.awayId ?? null,
             away: e?.away ?? null,
             kickoff: iso(e?.kickoffMs),
         };
@@ -182,17 +188,33 @@ export class ResultsBook {
      * `limit`, optionally of one sport. A result changes when it first comes, when it gets names it was missing and
      * when the site corrects its score: the same `id` then comes again, newer. `next` is what to pass as `since` to
      * continue; `reset` says `since` is beyond anything this book numbered (its file was lost): all kept results follow.
+     * `names` ({ sports, countries, leagues, teams }: Maps, each optional, as proxy.js siteNames gives them) adds the
+     * country and the league's and teams' names as the site shows them; the names the match lists gave stand in.
      */
-    read({ since = 0, limit = 500, sportId = null } = {}) {
+    read({ since = 0, limit = 500, sportId = null, names = {} } = {}) {
         this.prune();
         const reset = since > this.seq;
         const from = reset ? 0 : since;
         const changed = [...this.results.values()]
             .filter((r) => r.seq > from && (sportId === null || r.sportId === sportId))
             .sort((a, b) => a.seq - b.seq);
-        const results = changed.slice(0, limit);
+        const results = changed.slice(0, limit).map((r) => this.named(r, names));
         const more = changed.length > results.length;
         return { next: more ? results[results.length - 1].seq : this.seq, reset, more, results };
+    }
+
+    /** A result with display names, as read: a copy - what is kept (and saved) holds the names the match lists gave. */
+    named(r, names) {
+        // Results saved by versions before team ids (homeId/awayId) were kept read like ones without them.
+        const e = { sportId: r.sportId ?? null, leagueId: r.leagueId ?? null, countryId: r.countryId ?? null, homeId: r.homeId ?? null,
+            awayId: r.awayId ?? null, league: r.league ?? null, home: r.home ?? null, away: r.away ?? null };
+        const shown = namedEvent(e, { ...names, sports: names.sports ?? this.sports });
+        const { id, sportId, sport, leagueId, league, countryId, homeId, home, awayId, away, kickoff, ...rest } = r;
+        return {
+            id,
+            sportId: e.sportId, sport: shown.sport ?? sport ?? null, leagueId: e.leagueId, league: shown.league, countryId: e.countryId,
+            country: shown.country, homeId: e.homeId, home: shown.home, awayId: e.awayId, away: shown.away, kickoff: kickoff ?? null, ...rest,
+        };
     }
 
     /** Results and events older than keepMs (by kickoff, else by when they were seen) are dropped. */
