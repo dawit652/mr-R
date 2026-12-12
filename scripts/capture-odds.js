@@ -61,6 +61,11 @@ function shapeOf(json) {
     return kindOf(json);
 }
 
+// Query values that may be credentials: by name, or by length (a token's, a signature's) - in socket and call addresses.
+const SENSITIVE_PARAM = /^(access_token|token|tkn|jwt|id|key|k|sig|signature|auth|session|sid)$/i;
+const maskUrl = (address) => String(address).replace(/([?&])([^=&#]+)=([^&#]*)/g,
+    (all, sep, name, value) => (SENSITIVE_PARAM.test(name) || value.length >= 24 ? `${sep}${name}=<masked>` : all));
+
 const maskHeaders = (headers) => Object.fromEntries(Object.entries(headers ?? {})
     .filter(([name]) => !name.startsWith(':'))
     .map(([name, value]) => [name, SENSITIVE_HEADER.test(name) ? `<${String(value).length} characters>` : value]));
@@ -243,7 +248,7 @@ async function visit(browser, outDir) {
     // The socket, through a DevTools session of its own (as proxy.js and discover.js).
     const cdp = await page.createCDPSession();
     cdp.on('Network.webSocketCreated', ({ url }) => {
-        result.sockets.push({ at: seconds(), url: url.replace(/([?&](?:access_token|token|id)=)[^&]*/gi, '$1<masked>') });
+        result.sockets.push({ at: seconds(), url: maskUrl(url) });
     });
     cdp.on('Network.webSocketFrameReceived', ({ response }) => {
         const records = signalrRecords(response?.payloadData);
@@ -288,7 +293,7 @@ async function visit(browser, outDir) {
         const n = (perPath.get(key) ?? 0) + 1;
         perPath.set(key, n);
         const call = {
-            at: seconds(), method: req.method(), url: url.origin === API_ORIGIN ? url.pathname + url.search : url.href,
+            at: seconds(), method: req.method(), url: maskUrl(url.origin === API_ORIGIN ? url.pathname + url.search : url.href),
             type, status: res?.status() ?? null, ...(error ? { error } : {}),
         };
         if (!api) {
