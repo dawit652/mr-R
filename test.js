@@ -5,7 +5,7 @@
 //   node test.js /api/...       live: check these endpoints (default: the JSON calls under TARGET_API_BASE that the
 //                               site made during warmup, from /api/observed)
 //   node test.js --quick        live: skip the pacing checks (they make about 30 extra upstream calls)
-//   node test.js --mock         (or TARGET_MODE=mock) no live network calls: starts a fake pissbett1.com on 127.0.0.1:9911
+//   node test.js --mock         (or TARGET_MODE=mock) no live network calls: starts a fake meribets.com on 127.0.0.1:9911
 //                               (MOCK_SITE_PORT) with its WebSocket match feed, a cross-origin API and forward proxies, plus its own proxy.js instances on
 //                               spare ports (from MOCK_PORT_BASE, 18300), and runs every check - including the ones that need
 //                               control over upstream: proxy benching, the 403 backoff sequence, cookies across restarts.
@@ -31,13 +31,13 @@ const ONLY = ARGS.includes('--only') ? String(ARGS[ARGS.indexOf('--only') + 1] ?
 const CLIENT_TIMEOUT_MS = 60_000; // longer than the proxy's own 45s so we see its 504, not ours
 
 // The fake site (test/support/mock-upstream.js) loads its page at the default TARGET_HOME_PATH, and its API has a
-// stand-in match list: scheduled matches, and results with status=FINISHED. Mock instances give it a cache rule
-// (CACHE_SPORTS_PREFIX), as proxy.env will once the real endpoint is known.
-const MOCK_HOME_PATH = '/en/home';
-const MOCK_FIXTURES = '/api/sports/fixtures?status=SCHEDULED&limit=20&date=2026-12-10&sportSlug=football';
-const MOCK_RESULTS = '/api/sports/fixtures?status=FINISHED&limit=20&date=2026-12-09&sportSlug=football';
-const MOCK_CASES = [MOCK_FIXTURES, MOCK_RESULTS, '/api/sports/live'];
-const MOCK_SPORTS_PREFIX = '/api/sports/fixtures';
+// sample match list on a fake path (meribets' real endpoint isn't known yet): scheduled matches, and results with
+// status=FINISHED. Mock instances give it a cache rule (CACHE_SPORTS_PREFIX), as proxy.env will once the real endpoint is known.
+const MOCK_HOME_PATH = '/sport/digitain';
+const MOCK_FIXTURES = '/api/mock/matches?status=SCHEDULED&limit=20&date=2026-12-10&sportSlug=football';
+const MOCK_RESULTS = '/api/mock/matches?status=FINISHED&limit=20&date=2026-12-09&sportSlug=football';
+const MOCK_CASES = [MOCK_FIXTURES, MOCK_RESULTS, '/api/mock/live'];
+const MOCK_SPORTS_PREFIX = '/api/mock/matches';
 const MOCK_CACHE_ENDPOINT = MOCK_FIXTURES;
 
 let failures = 0;
@@ -341,7 +341,7 @@ async function runDiscoverLive() {
 }
 
 // ---------------------------------------------------------------------------
-// Mock: a fake pissbett1.com, own proxy instances - no live network calls
+// Mock: a fake meribets.com, own proxy instances - no live network calls
 // ---------------------------------------------------------------------------
 
 async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl }) {
@@ -349,11 +349,11 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
     const proxy = launch('pacing', ports.instances[0], { ...direct, REQUEST_JITTER_MS: '100-600', REQUEST_MIN_INTERVAL_MS: '300' });
     const c = client(proxy.url);
     const health = await waitForReady(c);
-    if (!check(Boolean(health), 'proxy warmed up against the fake pissbett1.com')) return proxy.kill();
+    if (!check(Boolean(health), 'proxy warmed up against the fake meribets.com')) return proxy.kill();
     check(health.target?.homeUrl === homeUrl && health.target?.apiBase === direct.TARGET_ORIGIN,
         `/health target: sessions load ${health.target?.homeUrl}, API base ${health.target?.apiBase}`);
-    check(health.feed?.state === 'ok' && health.feed.last?.matches === FEED_MATCHES,
-        `with the default settings the sports feed took its snapshot during warmup: ${health.feed?.state}, ${health.feed?.last?.matches} matches`);
+    check(health.feed?.state === 'off',
+        `with the default settings the sports feed is off - it speaks pissbett1's socket protocol (FEED_SPORTS=50 turns it on): ${health.feed?.state}`);
     await checkEndpoints(c, MOCK_CASES);
     const seen = await observedEndpoints(c);
     check(PAGE_CALLS.every((e) => seen.includes(e)), `/api/observed lists the page's own API calls with their ?endpoint= (${seen.join(', ')})`);
@@ -473,8 +473,9 @@ async function mockSportsFeed({ upstream, launch, direct, ports }) {
     console.log('\n===== mock: the sports feed - every match in one snapshot, renewed on a socket of its own =====');
     upstream.setChallenge(false);
     const refreshSec = 5;
+    // The feed is off by default (it speaks pissbett1's socket protocol); the fake site's socket speaks it, so turn it on.
     const proxy = launch('feed', ports.instances[6], {
-        ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', FEED_REFRESH_SEC: String(refreshSec), FEED_TIMEOUT_SEC: '3',
+        ...direct, FEED_SPORTS: '50', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', FEED_REFRESH_SEC: String(refreshSec), FEED_TIMEOUT_SEC: '3',
         FEED_STALE_MIN: '0.1', BLOCK_BACKOFF_STEPS_MS: '1500,3000', BLOCK_PAUSE_MS: '4000',
     });
     const c = client(proxy.url);
@@ -604,18 +605,18 @@ async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     console.log('\n===== mock: API on another origin, TARGET_API_BASE with a path =====');
     const apiBase = `http://127.0.0.1:${ports.api}/api`;
     const proxy = launch('cross-origin', ports.instances[4], {
-        ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/sports/fixtures', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+        ...direct, TARGET_API_BASE: apiBase, CACHE_SPORTS_PREFIX: '/mock/matches', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (site and API on different origins)')) return proxy.kill();
-    const endpoint = '/sports/fixtures?status=FINISHED&limit=5&date=2026-12-09&sportSlug=football';
+    const endpoint = '/mock/matches?status=FINISHED&limit=5&date=2026-12-09&sportSlug=football';
     const before = upstream.state.apiPortRequests;
     const r = await c.api(endpoint);
     check(r.status === 200 && r.body?.fixtures?.length === 5 && upstream.hits(`/api${endpoint}`) === 1
-        && upstream.state.apiPortRequests === before + 1, `?endpoint=${endpoint} -> ${r.status}, answered by ${apiBase}/sports/fixtures`);
+        && upstream.state.apiPortRequests === before + 1, `?endpoint=${endpoint} -> ${r.status}, answered by ${apiBase}/mock/matches`);
     check(proxy.log().includes(`[api] /api${endpoint} -> 200 (MISS, credentials: omit)`), 'the cross-origin call went without cookies (credentials: omit)');
     const again = await c.api(endpoint);
-    check(again.status === 200 && again.cache === 'HIT', `CACHE_SPORTS_PREFIX=/sports/fixtures is matched below TARGET_API_BASE -> ${again.cache}`);
+    check(again.status === 200 && again.cache === 'HIT', `CACHE_SPORTS_PREFIX=/mock/matches is matched below TARGET_API_BASE -> ${again.cache}`);
     const escape = await c.api('/../plain/');
     check(escape.status === 400, `?endpoint=/../plain/ (out of ${apiBase}) -> ${escape.status} (expected 400)`);
     proxy.kill();
@@ -715,8 +716,8 @@ async function mockProxyPool({ upstream, launch, ports, tmp }) {
     upstream.setProxyMode(0, 'dead');
     const proxy = launch('pool', ports.instances[2], {
         // A name, because Chrome never sends 127.0.0.1 through a proxy; mapped so "direct" reaches the fake site too.
-        TARGET_ORIGIN: `http://pissbett1.test:${ports.site}`, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX,
-        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP pissbett1.test 127.0.0.1',
+        TARGET_ORIGIN: `http://meribets.test:${ports.site}`, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX,
+        CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP meribets.test 127.0.0.1',
         PROXY_MODE: 'round-robin', PROXY_FILE: proxyFile, PROXY_FAIL_THRESHOLD: '2', PROXY_BENCH_MINUTES: '0.5',
         REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WATCHDOG_INTERVAL_MS: '1000',
     });
@@ -890,13 +891,13 @@ async function mockDiscovery({ upstream, ports, tmp }) {
 }
 
 async function runMock() {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-p-test-'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-r-test-'));
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
         instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27],
     };
-    console.log(`Mock run: fake pissbett1.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
+    console.log(`Mock run: fake meribets.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
     console.log(`Logs and state: ${tmp}`);
     let upstream;

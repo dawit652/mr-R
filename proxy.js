@@ -1846,7 +1846,7 @@ app.get('/api/ws/messages', async (req, res) => {
         + `"oldest":${page.oldest},"next":${page.next},"gap":${page.gap},"more":${page.more},"messages":${page.json}}`);
 });
 
-// Legacy: GET /fetch?url=https://pissbett1.com/en/home  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
+// Legacy: GET /fetch?url=https://www.meribets.com/sport/digitain  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
 app.get('/fetch', async (req, res) => {
     const targetUrl = req.query.url;
     if (!targetUrl || typeof targetUrl !== 'string') return res.status(400).json({ error: 'Missing ?url= parameter' });

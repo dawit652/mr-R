@@ -94,16 +94,16 @@ export function loadConfig(env = process.env) {
     for (const [old, replacement] of [['WARMUP_URL', 'TARGET_ORIGIN and TARGET_HOME_PATH'], ['API_ORIGIN', 'TARGET_API_BASE']]) {
         if (raw(old) !== undefined) throw new ConfigError(`${old} is no longer used - set ${replacement} instead and remove ${old} (see proxy.env.example)`);
     }
-    const origin = httpUrl('TARGET_ORIGIN', 'https://pissbett1.com');
+    const origin = httpUrl('TARGET_ORIGIN', 'https://www.meribets.com');
     if (origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password) {
-        throw new ConfigError(`TARGET_ORIGIN=${raw('TARGET_ORIGIN')} is invalid: expected scheme and host only, e.g. https://pissbett1.com `
+        throw new ConfigError(`TARGET_ORIGIN=${raw('TARGET_ORIGIN')} is invalid: expected scheme and host only, e.g. https://www.meribets.com `
             + '(the page path goes in TARGET_HOME_PATH)');
     }
     const TARGET_ORIGIN = origin.origin;
-    const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? '/en/home';
+    const TARGET_HOME_PATH = raw('TARGET_HOME_PATH') ?? '/sport/digitain';
     const homeUrl = /^\/(?!\/)[^\s\\]*$/.test(TARGET_HOME_PATH) ? new URL(TARGET_HOME_PATH, TARGET_ORIGIN) : null;
     if (homeUrl?.origin !== TARGET_ORIGIN) {
-        throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /en/home`);
+        throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /sport/digitain`);
     }
     const viewport = (raw('PAGE_VIEWPORT') ?? '').match(/^(\d{3,4})x(\d{3,4})$/);
     if (raw('PAGE_VIEWPORT') && !viewport) {
@@ -113,13 +113,13 @@ export function loadConfig(env = process.env) {
     for (const p of TARGET_THEN_PATHS) {
         if (!/^\/(?!\/)[^\s\\]*$/.test(p) || new URL(p, TARGET_ORIGIN).origin !== TARGET_ORIGIN) {
             throw new ConfigError(`TARGET_THEN_PATHS has an invalid path "${p}": expected paths starting with a single "/", `
-                + 'separated by commas, e.g. /en/sport/pre-match/today/50,/en/sport/pre-match/upcoming');
+                + 'separated by commas, e.g. /first/page,/second/page');
         }
     }
     const apiBase = httpUrl('TARGET_API_BASE', TARGET_ORIGIN);
     if (apiBase.search || apiBase.hash || apiBase.username || apiBase.password) {
         throw new ConfigError(`TARGET_API_BASE=${raw('TARGET_API_BASE')} is invalid: expected scheme, host and optionally a path `
-            + '(e.g. https://pissbett1.com/api), without a ?query, #fragment or credentials');
+            + '(e.g. https://api.example.com/v1), without a ?query, #fragment or credentials');
     }
     const CACHE_SPORTS_PREFIX = raw('CACHE_SPORTS_PREFIX') ?? '';
     if (CACHE_SPORTS_PREFIX && !/^\/[^\s?#]*$/.test(CACHE_SPORTS_PREFIX)) {
@@ -127,8 +127,9 @@ export function loadConfig(env = process.env) {
             + 'e.g. /api/sports/ (without the ?query - rules ignore it)');
     }
 
-    // Sports feed (feed.js): every match of these sports in one snapshot. pissbett1's football is 50; off turns it off.
-    const feedSports = raw('FEED_SPORTS') ?? '50';
+    // Sports feed (feed.js): every match of these sports in one snapshot, asked in pissbett1's socket protocol - so off
+    // unless the target is pissbett1 (its football is 50).
+    const feedSports = raw('FEED_SPORTS') ?? 'off';
     const FEED_SPORTS = /^(off|none|0)$/i.test(feedSports) ? [] : [...new Set(feedSports.split(',').map((s) => s.trim()))].map(Number);
     if (FEED_SPORTS.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
         throw new ConfigError(`FEED_SPORTS=${feedSports} is invalid: expected sport ids separated by commas (pissbett1's football is 50), or off`);

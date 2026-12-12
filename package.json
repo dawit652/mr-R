@@ -1,7 +1,7 @@
 {
   "name": "scraping-proxy",
   "version": "1.0.0",
-  "description": "API proxy that serves a target site's JSON API (pissbett1.com by default)",
+  "description": "API proxy that serves a target site's JSON API (www.meribets.com by default)",
   "main": "proxy.js",
   "scripts": {
     "start": "node start.js",

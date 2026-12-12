@@ -1,18 +1,21 @@
 #Requires -RunAsAdministrator
 <#
-  Registers mr-hulu1 as a scheduled task that starts when Windows boots (no login needed, runs as
+  Registers mr-r as a scheduled task that starts when Windows boots (no login needed, runs as
   SYSTEM) and comes back if it ever stops. Run once from an elevated PowerShell in the project folder:
 
       powershell -ExecutionPolicy Bypass -File deploy\install-windows-task.ps1
 
-  Check:   Get-ScheduledTask mr-hulu1 | Get-ScheduledTaskInfo
+  A task already registered under the same name is replaced (-Force). The default is mr-r - not the mr-hulu1 that
+  earlier copies of this script use - so it can't take over another proxy's task; -TaskName <name> picks another.
+
+  Check:   Get-ScheduledTask mr-r | Get-ScheduledTaskInfo
   Logs:    logs\proxy-<port>.log in the project folder
-  Pause:   Disable-ScheduledTask mr-hulu1; Stop-ScheduledTask mr-hulu1
-  Resume:  Enable-ScheduledTask mr-hulu1; Start-ScheduledTask mr-hulu1
-  Remove:  Unregister-ScheduledTask mr-hulu1 -Confirm:$false
+  Pause:   Disable-ScheduledTask mr-r; Stop-ScheduledTask mr-r
+  Resume:  Enable-ScheduledTask mr-r; Start-ScheduledTask mr-r
+  Remove:  Unregister-ScheduledTask mr-r -Confirm:$false
 #>
 param(
-    [string]$TaskName = 'mr-hulu1'
+    [string]$TaskName = 'mr-r'
 )
 $ErrorActionPreference = 'Stop'
 

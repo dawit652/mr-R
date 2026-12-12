@@ -1,0 +1,28 @@
+# systemd unit for Linux servers: starts mr-r at boot and restarts it if it ever stops.
+# Paths assume the project is in /opt/mr-r and runs as user "mrr" - see deploy/README.md.
+#
+#   sudo cp deploy/mr-r.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mr-r
+#   journalctl -u mr-r -f        (also /opt/mr-r/logs/proxy-<port>.log)
+
+[Unit]
+Description=mr-r API proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mrr
+WorkingDirectory=/opt/mr-r
+# Settings: /opt/mr-r/proxy.env (see proxy.env.example)
+ExecStart=/usr/bin/node /opt/mr-r/start.js
+Restart=always
+RestartSec=5
+# Exit code 78 = unsafe configuration (e.g. HOST exposed without PROXY_TOKEN): fix it instead of looping.
+RestartPreventExitStatus=78
+# On stop, SIGTERM goes to start.js only; it shuts proxy.js and Chrome down cleanly. Leftovers are killed after 30s.
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

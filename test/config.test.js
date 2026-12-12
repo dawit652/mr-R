@@ -18,10 +18,10 @@ test('defaults match the documented values', () => {
     assert.equal(c.BLOCK_WARN_PCT, 5);
     assert.equal(c.BLOCK_WARN_WINDOW_MS, 5 * 60_000);
     assert.equal(c.COOKIE_SAVE_INTERVAL_MS, 10 * 60_000);
-    assert.equal(c.TARGET_ORIGIN, 'https://pissbett1.com');
-    assert.equal(c.TARGET_HOME_PATH, '/en/home');
-    assert.equal(c.TARGET_HOME_URL, 'https://pissbett1.com/en/home');
-    assert.equal(c.TARGET_API_BASE, 'https://pissbett1.com');
+    assert.equal(c.TARGET_ORIGIN, 'https://www.meribets.com');
+    assert.equal(c.TARGET_HOME_PATH, '/sport/digitain');
+    assert.equal(c.TARGET_HOME_URL, 'https://www.meribets.com/sport/digitain');
+    assert.equal(c.TARGET_API_BASE, 'https://www.meribets.com');
     assert.equal(c.CACHE_SPORTS_PREFIX, '');
     assert.equal(c.WS_BUFFER_BYTES, 20 * 1024 * 1024);
     assert.equal(c.WS_STALE_MS, 120_000);
@@ -98,10 +98,12 @@ test('the old UPSTREAM_RPS setting produces a warning, not an error', () => {
     assert.equal(loadConfig({ UPSTREAM_RPS: '5' }).warnings.length, 1);
 });
 
-test("the sports feed: on by default for pissbett1's football, every 2 min for 30 days; off turns it off", () => {
+test("the sports feed: off by default (pissbett1's protocol); FEED_SPORTS=50 asks for football every 2 min for 30 days", () => {
     const c = loadConfig({});
-    assert.deepEqual([c.FEED_ENABLED, c.FEED_SPORTS, c.FEED_MARKETS], [true, [50], ['1x2', 'OU', 'BTS', 'AH', 'DC']]);
-    assert.deepEqual([c.FEED_DAYS, c.FEED_REFRESH_MS, c.FEED_TIMEOUT_MS, c.FEED_STALE_MS, c.FEED_SOCKET_URL], [30, 120_000, 30_000, 600_000, null]);
+    assert.deepEqual([c.FEED_ENABLED, c.FEED_SPORTS], [false, []]);
+    const on = loadConfig({ FEED_SPORTS: '50' });
+    assert.deepEqual([on.FEED_ENABLED, on.FEED_SPORTS, on.FEED_MARKETS], [true, [50], ['1x2', 'OU', 'BTS', 'AH', 'DC']]);
+    assert.deepEqual([on.FEED_DAYS, on.FEED_REFRESH_MS, on.FEED_TIMEOUT_MS, on.FEED_STALE_MS, on.FEED_SOCKET_URL], [30, 120_000, 30_000, 600_000, null]);
     for (const off of ['off', 'OFF', 'none', '0']) {
         const o = loadConfig({ FEED_SPORTS: off });
         assert.deepEqual([o.FEED_ENABLED, o.FEED_SPORTS], [false, []], off);

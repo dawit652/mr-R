@@ -1,17 +1,18 @@
-// Fake pissbett1.com for `node test.js --mock` (no live network calls): a Next.js-style site whose /en/home page
+// Fake meribets.com for `node test.js --mock` (no live network calls): a Next.js-style site whose /sport/digitain page
 // loads JSON from its own /api/ routes, behind a Cloudflare-style challenge; the same API on a second port
 // (cross-origin, for TARGET_API_BASE on another host); and HTTP forward proxies (Basic auth) - each switchable
-// into failure modes, with counters the checks read. pissbett1.com's real sports endpoint isn't identified yet
-// (node scripts/discover.js), so the match list is a stand-in that only has to be JSON the proxy passes through:
-// /api/sports/fixtures?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures, pagination }.
-// Like the real site, the page also gets matches over a WebSocket (SOCKET_PATH, as wss://sp.pissbett1.com/uws-player).
+// into failure modes, with counters the checks read. meribets' real sports endpoint isn't identified yet
+// (node scripts/discover.js), so the match list is a sample on an obviously fake path - not meribets' API, only JSON
+// the proxy passes through: /api/mock/matches?status=SCHEDULED|LIVE|FINISHED&limit=&date=&sportSlug= -> { fixtures, pagination }.
+// The page also gets matches over a WebSocket (SOCKET_PATH) in pissbett1's protocol (wss://sp.pissbett1.com/uws-player),
+// which /api/ws/messages and the sports feed (feed.js) are tested against.
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import zlib from 'node:zlib';
 
 // What the home page fetches: a large match list (over the 20 KB scripts/discover.js lists by default)
 // and a small live list.
-export const PAGE_CALLS = ['/api/sports/fixtures?status=SCHEDULED&limit=500&date=2026-12-10&sportSlug=football', '/api/sports/live'];
+export const PAGE_CALLS = ['/api/mock/matches?status=SCHEDULED&limit=500&date=2026-12-10&sportSlug=football', '/api/mock/live'];
 
 const TOTAL_FIXTURES = 250;
 const LEAGUE = { id: 'league-mock', name: 'Mock League', logo: null, country: 'Mockland', sport: 'football', rank: 1 };
@@ -195,14 +196,14 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         if (state.apiMode === 'block403') return send(403, { error: 'Forbidden' });
         if (state.apiMode === 'block429') return send(429, { error: 'Too many requests' });
         switch (url.pathname) {
-            case '/api/sports/fixtures': {
+            case '/api/mock/matches': {
                 const status = url.searchParams.get('status') || 'SCHEDULED';
                 const limit = Number(url.searchParams.get('limit')) || 20;
                 const fixtures = Array.from({ length: Math.min(limit, TOTAL_FIXTURES) }, (_, i) => fixture(i, status));
                 const pagination = { page: 1, limit, total: TOTAL_FIXTURES, totalPages: Math.ceil(TOTAL_FIXTURES / limit) };
                 return send(200, { fixtures, pagination }, 150);
             }
-            case '/api/sports/live': return send(200, { enabled: true, matches: [fixture(0, 'LIVE')], at: Date.now() });
+            case '/api/mock/live': return send(200, { enabled: true, matches: [fixture(0, 'LIVE')], at: Date.now() });
             case '/api/hold': return undefined; // never answered: a connection the page keeps open
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
             default: return send(404, { error: 'Not found' });
@@ -210,7 +211,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     }
 
     // The site. Without cf_clearance every page shows "Just a moment..." which sets the cookie and reloads, like
-    // Cloudflare. With it, every page (e.g. /en/home) is Next.js-style and fetches its data from /api/ on the same origin.
+    // Cloudflare. With it, every page (e.g. /sport/digitain) is Next.js-style and fetches its data from /api/ on the same origin.
     const site = http.createServer((req, res) => {
         const url = new URL(req.url, 'http://x');
         if (url.pathname.startsWith('/api/')) return serveApi(req, res, url);
@@ -226,7 +227,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         if (!cleared) state.challengeServes++;
         res.writeHead(200, { 'content-type': 'text/html' });
         res.end(cleared
-            ? `<!DOCTYPE html><html><head><title>Pissbett1 (mock)</title></head><body><div id="__next">Sports</div>
+            ? `<!DOCTYPE html><html><head><title>Meribets (mock)</title></head><body><div id="__next">Sports</div>
                <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}},"page":"${url.pathname}","buildId":"mock"}</script>
                <script>${PAGE_CALLS.map((call) => `fetch('${call}').catch(() => {});`).join(' ')}
                  const ws = new WebSocket('ws://' + location.host + '${SOCKET_PATH}${SOCKET_QUERY}');
@@ -246,7 +247,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         serveApi(req, res, new URL(req.url, 'http://x'));
     })]);
 
-    // Forward proxies for plain http:// targets. Every hostname maps to 127.0.0.1 (e.g. pissbett1.test).
+    // Forward proxies for plain http:// targets. Every hostname maps to 127.0.0.1 (e.g. meribets.test).
     const expectedAuth = `Basic ${Buffer.from(proxyAuth).toString('base64')}`;
     for (const proxy of state.proxies) {
         servers.push([proxy.port, http.createServer((req, res) => {

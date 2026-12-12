@@ -1,11 +1,12 @@
-# Running mr-hulu1 on a server
+# Running mr-r on a server
 
 `start.js` runs `proxy.js` and restarts it if it crashes or stops responding. The files here make
 the operating system start `start.js` at boot and restart it if it ever stops, so the proxy comes
 back by itself after a server restart.
 
 Settings go in `proxy.env` in the project folder (copy `proxy.env.example`). Logs are written to
-`logs/proxy-<port>.log`; saved cookies to `.proxy-state/cookies.json`.
+`logs/proxy-<port>.log`; saved cookies to `.proxy-state/cookies.json`. The port is 8080 unless `PORT`
+says otherwise: give each mr-* proxy on the same server its own.
 
 By default the proxy only listens on `127.0.0.1`, which is right when the programs using it run on
 the same server. To reach it from other machines, set `HOST=0.0.0.0` **and** `PROXY_TOKEN` (the
@@ -14,36 +15,36 @@ proxy refuses to start exposed without a token), and limit the port with the ser
 ## Linux (systemd)
 
 1. Install Node.js 20 or newer and Google Chrome (`google-chrome-stable`).
-2. Copy the project to `/opt/mr-hulu1` and install dependencies (the system Chrome is used, so
+2. Copy the project to `/opt/mr-r` and install dependencies (the system Chrome is used, so
    Puppeteer's own download can be skipped):
 
    ```bash
-   cd /opt/mr-hulu1 && PUPPETEER_SKIP_DOWNLOAD=1 npm install --omit=dev
+   cd /opt/mr-r && PUPPETEER_SKIP_DOWNLOAD=1 npm install --omit=dev
    ```
 
 3. Create the service user and give it the folder:
 
    ```bash
-   sudo useradd --system --home-dir /opt/mr-hulu1 --shell /usr/sbin/nologin mrhulu1
-   sudo chown -R mrhulu1: /opt/mr-hulu1
+   sudo useradd --system --home-dir /opt/mr-r --shell /usr/sbin/nologin mrr
+   sudo chown -R mrr: /opt/mr-r
    ```
 
-4. Create `/opt/mr-hulu1/proxy.env` containing at least `CHROME_PATH=/usr/bin/google-chrome-stable`.
+4. Create `/opt/mr-r/proxy.env` containing at least `CHROME_PATH=/usr/bin/google-chrome-stable`.
 5. Install and start the service:
 
    ```bash
-   sudo cp deploy/mr-hulu1.service /etc/systemd/system/
-   sudo systemctl daemon-reload && sudo systemctl enable --now mr-hulu1
+   sudo cp deploy/mr-r.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now mr-r
    ```
 
-6. Check it: `systemctl status mr-hulu1`, `curl -s 127.0.0.1:8080/health`, `journalctl -u mr-hulu1 -f`.
+6. Check it: `systemctl status mr-r`, `curl -s 127.0.0.1:8080/health`, `journalctl -u mr-r -f`.
 
-Stop: `sudo systemctl stop mr-hulu1`. Don't start at boot: `sudo systemctl disable mr-hulu1`.
+Stop: `sudo systemctl stop mr-r`. Don't start at boot: `sudo systemctl disable mr-r`.
 
 ## Windows
 
 1. Install Node.js 20 or newer and Google Chrome.
-2. Copy the project to a folder such as `C:\mr-hulu1` and run `npm install` in it.
+2. Copy the project to a folder such as `C:\mr-r` and run `npm install` in it.
 3. Optional: create `proxy.env` (e.g. `CHROME_PATH=...` if Chrome is installed elsewhere).
 4. In an elevated PowerShell in the project folder:
 
@@ -51,13 +52,13 @@ Stop: `sudo systemctl stop mr-hulu1`. Don't start at boot: `sudo systemctl disab
    powershell -ExecutionPolicy Bypass -File deploy\install-windows-task.ps1
    ```
 
-   This registers the scheduled task `mr-hulu1`: it runs `node start.js` as SYSTEM at every boot,
+   This registers the scheduled task `mr-r`: it runs `node start.js` as SYSTEM at every boot,
    with no login needed, and retries every 5 minutes if it is ever not running.
 
 5. Check it: `Invoke-RestMethod http://127.0.0.1:8080/health`, and `logs\proxy-8080.log`.
 
-Pause: `Disable-ScheduledTask mr-hulu1; Stop-ScheduledTask mr-hulu1`.
-Remove: `Unregister-ScheduledTask mr-hulu1 -Confirm:$false`.
+Pause: `Disable-ScheduledTask mr-r; Stop-ScheduledTask mr-r`.
+Remove: `Unregister-ScheduledTask mr-r -Confirm:$false`.
 
 ## After a reboot
 
@@ -72,9 +73,9 @@ Three settings in `proxy.env` say which site the proxy serves. Restart after cha
 
 | Setting | Default | What it is |
 |---|---|---|
-| `TARGET_ORIGIN` | `https://pissbett1.com` | The site: scheme and host, no path. `/fetch?url=` only accepts URLs on it. |
-| `TARGET_HOME_PATH` | `/en/home` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
-| `TARGET_API_BASE` | `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://pissbett1.com/api`); endpoints can't leave it. |
+| `TARGET_ORIGIN` | `https://www.meribets.com` | The site: scheme and host, no path. `/fetch?url=` only accepts URLs on it. |
+| `TARGET_HOME_PATH` | `/sport/digitain` | The page every session loads (warmup and refreshes): `TARGET_ORIGIN` + `TARGET_HOME_PATH`. |
+| `TARGET_API_BASE` | `TARGET_ORIGIN` | `/api/fetch?endpoint=/path` calls `TARGET_API_BASE` + `/path`. Set it when the API is on another host or under a fixed path (e.g. `https://api.example.com/v1`); endpoints can't leave it. |
 
 When the target changes, comment out the previous site's `CACHE_SPORTS_PREFIX` in `proxy.env` until
 step 3 below: a prefix that belonged to the old site could match an unrelated path on the new one.
@@ -97,10 +98,8 @@ lists every JSON answer, small ones included; `--wait-ms 20000` waits longer for
 late. When nothing JSON shows up, its notes say whether the page gets its data another way (React
 Server Components data, or embedded in the HTML). Only GET endpoints under `TARGET_API_BASE` can be
 served. It also lists the page's WebSockets - how many messages each received, their size, the shape
-of the largest, and what the page sent on it (its requests, such as pissbett1's `subscribeTo...`
-actions): a site that pushes its data over a socket shows up there, and `GET /api/ws/messages` serves it
-(below). If pissbett1 changes how its pages ask (the sports feed's `feed.lastError` would show it), the
-requests listed there are where to start.
+of the largest, and what the page sent on it (its requests): a site that pushes its data over a socket
+shows up there, and `GET /api/ws/messages` serves it (below).
 
 **2. Try it through the proxy** with that `curl` line, or with the end-to-end checks:
 
@@ -122,6 +121,27 @@ The prefix is compared with the `?endpoint=` path without its query string, so `
 `?device=` variants all fall under the rule (each variant is still cached separately). `GET /health`
 lists the active rules under `cache.rules`, and a repeated call answers `X-Cache: HIT`. Endpoints
 without a rule are never cached; rules for more endpoints go in `CACHE_RULES` in `proxy.js`.
+
+### www.meribets.com (current target)
+
+Not mapped yet (12 Dec 2026) - start with step 1. Until then sessions load
+`https://www.meribets.com/sport/digitain` and `/api/fetch` calls endpoints on `https://www.meribets.com`.
+
+`/sport/digitain` suggests the sportsbook is Digitain's, which is often embedded as an iframe from
+another host. If discovery shows that:
+
+- **Match data listed as "not under TARGET_API_BASE"** (another host): set `TARGET_API_BASE` to it and
+  try step 2. `/api/fetch` makes the call from the session page on `www.meribets.com`, so it only works
+  if that host accepts cross-origin calls from there (CORS).
+- **That fails, or the data comes over a socket inside the iframe:** discovery lists an iframe's
+  XHR/fetch calls, but its socket list and `GET /api/ws/messages` don't see sockets inside an iframe from
+  another site. Point the session at the iframe's own page instead - `TARGET_ORIGIN` and
+  `TARGET_HOME_PATH` from its `src` (Chrome DevTools, Elements) - and run discovery again: its calls and
+  sockets are then the page's own. `/fetch?url=` then only accepts URLs on that host.
+
+Once it runs, watch `GET /health` for a while: sessions rebuilt every few minutes with
+`session.websocket.stale` mean the site's sockets stay quiet longer than `WS_STALE_SEC` (120) - raise
+it, or set 0.
 
 ### Data over a WebSocket: GET /api/ws/messages
 
@@ -179,6 +199,9 @@ curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what 
 
 ### Every match: the sports feed (FEED_*)
 
+**pissbett1 only - off by default.** It asks the site's socket in pissbett1's protocol; with the
+settings under "Previous target: pissbett1.com's endpoints" (below), `FEED_SPORTS=50` turns it on.
+
 pissbett1's pages each ask its socket for one list - the home page its top events, the today page today's
 matches, the upcoming page the soonest 100 - and a list's prices are a snapshot taken when it is asked for:
 the site pushes no price changes afterwards. Recording the pages alone gives part of the site, renewed only
@@ -200,8 +223,9 @@ one answer with every football match the site lists - **1,136 matches in 188 lea
   match in the new session's first messages.
 - The feed asks at the address of the page's socket that sent the site's menu (`{ menu, sports, countries,
   leagues }`). A page whose socket sends no menu - the site's protocol changed - gets `feed.lastError` saying
-  so, and `degraded` once that lasts `FEED_STALE_MIN`, rather than a silently smaller board. For a target
-  other than pissbett1, set `FEED_SPORTS=off`.
+  so, and `degraded` once that lasts `FEED_STALE_MIN`, rather than a silently smaller board; discovery's
+  socket list shows what pissbett1's pages send now, the place to start. For any other target leave the
+  feed off (the default).
 - Nothing is asked while the 403/429 gate is closed, and a socket the site refuses (HTTP 403/429 on its
   handshake) closes the gate like a refused API call.
 - A refresh with no answer within `FEED_TIMEOUT_SEC` (30), or with no matches, is tried again after 15 s,
@@ -210,7 +234,7 @@ one answer with every football match the site lists - **1,136 matches in 188 lea
 
 | Setting | Default | What it is |
 |---|---|---|
-| `FEED_SPORTS` | `50` | Sport ids, comma-separated (the menu's `sports`: football is 50); `off` turns the feed off |
+| `FEED_SPORTS` | `off` | Sport ids, comma-separated (the menu's `sports`: football is 50); `off` turns the feed off |
 | `FEED_DAYS` | `30` | How far ahead, in days (1-90) |
 | `FEED_REFRESH_SEC` | `120` | A new snapshot this often (5-3600) |
 | `FEED_MARKETS` | `1x2,OU,BTS,AH,DC` | Market codes asked for: the site's own football list (other sports use other codes) |
@@ -233,14 +257,17 @@ the feed on, a server set up that way should drop `SESSION_MAX_AGE_MIN=10` and `
 (`PAGE_VIEWPORT` can stay), then restart. `WS_BUFFER_MB` (20) holds about four snapshots: a reader more than
 about eight minutes behind gets `gap: true` and catches up with the next whole snapshot.
 
-### pissbett1.com's endpoints
+### Previous target: pissbett1.com's endpoints
 
-Checked on 2026-12-10 against the live site, through the proxy. The site is a single-page app, not
-Next.js, and pissbett1.com itself has no `/api/` routes: its data comes from subdomains - matches and
-odds from `sp.pissbett1.com` over a WebSocket, match results from `api.pissbett1.com`. Its page never
-goes network-idle (it keeps connections open), so sessions wait for the document and then at most 10 s.
+Kept for switching back. Checked on 2026-12-10 against the live site, through the proxy. The site is
+a single-page app, not Next.js, and pissbett1.com itself has no `/api/` routes: its data comes from
+subdomains - matches and odds from `sp.pissbett1.com` over a WebSocket, match results from
+`api.pissbett1.com`. Its page never goes network-idle (it keeps connections open), so sessions wait
+for the document and then at most 10 s.
 
-Settings: `TARGET_HOME_PATH=/en/home` (the default) and `TARGET_API_BASE=https://api.pissbett1.com`.
+Settings: `TARGET_ORIGIN=https://pissbett1.com`, `TARGET_HOME_PATH=/en/home`,
+`TARGET_API_BASE=https://api.pissbett1.com`, `FEED_SPORTS=50` (the sports feed above) and
+`CACHE_SPORTS_PREFIX=/api/sportsbook/finished-events` (below).
 
 | Data | How to get it |
 |---|---|
@@ -485,7 +512,7 @@ down. pissbett1 had refused nothing by then; these defaults keep a spell from tu
 
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
-node test.js --mock     # everything against a fake pissbett1.com on 127.0.0.1:9911, no live network calls
+node test.js --mock     # everything against a fake meribets.com on 127.0.0.1:9911, no live network calls
                         # (~5 min; also ports 18300-18327 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
 node test.js --mock --only feed   # one mock scenario: feed, websocket, backoff, pool, persistence, discovery...
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
