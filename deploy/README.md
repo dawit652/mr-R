@@ -326,14 +326,25 @@ of 12 Dec 2026:
      counts 0.
    - **+ 2** for a league already in the feed, so that the leagues at its edge do not come and go with each
      refresh.
-4. Last come simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga 2x3", e-soccer) and
-   the site's copies of real leagues for special markets ("Premier League - Cards and Corners").
+4. Last come simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga 2x3", "LaLiga SRL", the
+   site's virtual sports) and the site's copies of real leagues for special markets ("Premier League - Cards
+   and Corners").
 
-`TOP_EXCLUDE_LEAGUES` are never taken. With `TOP_SPORTS` set, only those sports are (a league in
-`TOP_LEAGUES` still is). Leagues are taken whole, best first, while their matches fit in `TOP_MATCHES`. The
-earliest matches of the first league that does not fit fill the rest (`complete: false` in
-`/api/top/leagues`). Only matches kicking off within `TOP_DAYS` (14) count, and a match leaves the feed when
-it kicks off.
+What is never taken:
+
+- **`TOP_EXCLUDE_LEAGUES`:** these leagues.
+- **`TOP_EXCLUDE_SPORTS`:** these sports. By default it is `esports`: every e-sport the site lists,
+  recognised by its name. On 12 Dec 2026 there were at least 30, among them CS:GO, Dota 2, League of Legends,
+  Valorant, FIFA, E-Football and E-Basketball. It also covers e-sport leagues the site files under a real
+  sport ("Esoccer Battle" under football). Add sport ids after it, as `sportId` in `/api/top/leagues?all=1`
+  gives them: `esports,11` leaves boxing out too. A list without `esports` lets e-sports in, and `off` leaves
+  no sport out.
+- **`TOP_SPORTS`, when set:** every sport not in it. An e-sport listed there is taken all the same.
+
+A league in `TOP_LEAGUES` is always taken, whatever these say. Leagues are taken whole, best first, while
+their matches fit in `TOP_MATCHES`. The earliest matches of the first league that does not fit fill the rest
+(`complete: false` in `/api/top/leagues`). Only matches kicking off within `TOP_DAYS` (14) count, and a match
+leaves the feed when it kicks off.
 
 **Odds:** each match's main markets, main line only (the ones `/api/odds` gives, above). The proxy asks for
 them with the site's own price call (`POST /pc/AD028`, ten matches a call) and asks again as they age. Within
@@ -384,7 +395,8 @@ three days every 30, and after that hourly. `TOP_ODDS_AGE_SCALE` multiplies thes
   | `matches`, `selected`, `complete`, `nextKickoff` | Its upcoming matches, how many are in the feed, whether all are, the next kickoff |
 
   `all=1` adds the leagues that did not fit (`selected: 0`) and the ones the settings leave out
-  (`rank: null`, with `excludedBy`).
+  (`rank: null`). `excludedBy` names the setting that left a league out; for an e-sport it is
+  `TOP_EXCLUDE_SPORTS=esports`.
 - The feed is saved to `TOP_FILE` (`.proxy-state/top.json`) every 5 minutes while it changes, and at a
   graceful stop. After a restart the proxy serves it at once, less the matches that kicked off meanwhile,
   with `stale: true` until its first ranking.

@@ -12,8 +12,10 @@
 //   - the operator's own order: the sequences its pages sort sports (/pc/AD016), countries (/pc/AD023) and leagues
 //     (/pc/AD024) by - 1000 is none (World 1, Europe 1, Austria 7, Belgium 10; Mixed Martial Arts 80, Boxing 90).
 // TOP_LEAGUES come first of all (the owner's choice), in their order; TOP_EXCLUDE_LEAGUES never; TOP_SPORTS, when set,
-// keeps the feed to those sports. Simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga 2x3") and the
-// site's copies of real leagues for special markets ("Premier League - Cards and Corners") come after every other one.
+// keeps the feed to those sports, and TOP_EXCLUDE_SPORTS leaves sports out - by default every e-sport (isEsports). A
+// league in TOP_LEAGUES is taken all the same. Simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga
+// 2x3") and the site's copies of real leagues for special markets ("Premier League - Cards and Corners") come after
+// every other one.
 //
 // The others are ranked by a score of 0-100, shown at GET /api/top/leagues:
 //     45 x depth   the median odd count of its matches, on a log scale: 400 or more is 1
@@ -94,6 +96,29 @@ export function demotedFor(...names) {
     return null;
 }
 
+// E-sports, by the sport's name as the site gives it. On 12 Dec 2026 its sport list (/pc/AD016, /pc/AD017/1) had at least 30,
+// among its other sports by id: "Counter-Strike: GO (CS:GO)", "Dota 2", "League of Legends (LoL)", "Valorant", "King of
+// Glory (KoG)", "NBA 2K", "FIFA", "Rainbow Six (R6)", "E-Football", "E-Basketball", "E-Ice hockey", "Electronic sports"...
+// (/pc/AD016: "E-Sports", "CS:GO", "DOTA 2", "LOL", "NBA2k"). The site's virtual sports are simulated, not e-sports.
+const ESPORT_SPORT = new RegExp(`\\b(${[
+    'e-?sports?', 'electronic sports', 'counter-?strike', 'cs:? ?go', 'cs2', 'dota', 'league of legends', 'lol', 'hearthstone',
+    'heroes of the storm', 'king of glory', 'honou?r of kings', 'nba ?2k', 'overwatch', 'rocket league', 'starcraft', 'rainbow six',
+    'artifact', 'warcraft', 'fifa', 'call of duty', 'smite', 'fortnite', 'pubg', 'valorant', 'street fighter', 'world of tanks',
+    'mobile legends', 'arena of valor', 'apex legends', 'free fire', 'tekken', 'mortal kombat',
+    'e-?(football|soccer|basketball|tennis|ice ?hockey|hockey|volleyball|cricket|fighting)',
+].join('|')})\\b`, 'i');
+// ...and by a league's name, for e-sports filed under a real sport ("Esoccer Battle - 8 mins play" under Football).
+// Narrower than the sport names: a league may be called "FIFA World Cup".
+const ESPORT_LEAGUE = /\be-?(sports?|soccer|football|basketball|hockey|tennis|volleyball|cricket)\b/i;
+
+const esportSport = (sport) => typeof sport === 'string' && ESPORT_SPORT.test(sport);
+const esportLeague = (...names) => names.some((name) => typeof name === 'string' && ESPORT_LEAGUE.test(name));
+
+/** Whether a league is an e-sport's: by its sport's name, or by its own (`league`, `listName`). */
+export function isEsports({ sport = null, league = null, listName = null } = {}) {
+    return esportSport(sport) || esportLeague(league, listName);
+}
+
 const median = (sorted) => (sorted.length ? (sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2) : 0);
 const byKickoff = (a, b) => (a.kickoffMs ?? Infinity) - (b.kickoffMs ?? Infinity) || a.id - b.id; // NaN (both unknown) -> by id
 const placed = (sequence) => 1 - Math.min(Math.max(sequence, 0), NO_SEQUENCE) / NO_SEQUENCE;
@@ -111,15 +136,28 @@ function earliestKickoff(entries) {
  *   signals: { names: { sports, countries, leagues, catalogue } (Maps, as matches.js namedEvent and leagueCatalogue give
  *            them), sportSequences, countrySequences (Maps id -> sequence), popular: [league ids] }
  *   options: { pinned: [league ids] (TOP_LEAGUES), exclude: [league ids] (TOP_EXCLUDE_LEAGUES), sports: [sport ids]
- *            (TOP_SPORTS; none: every sport), kept: Set of the league ids in the feed now }
+ *            (TOP_SPORTS; none: every sport), excludeSports: [sport ids] and excludeEsports (TOP_EXCLUDE_SPORTS; an e-sport
+ *            listed in `sports` is taken all the same, an e-sport's league under another sport not), kept: Set of the league
+ *            ids in the feed now }
  * A pinned league is ranked whatever its sport; excluded ones are in `excluded`, with the setting that left them out.
  */
 export function rankLeagues(events, { names = {}, sportSequences = new Map(), countrySequences = new Map(), popular = [] } = {},
-    { pinned = [], exclude = [], sports = [], kept = new Set() } = {}) {
+    { pinned = [], exclude = [], sports = [], excludeSports = [], excludeEsports = false, kept = new Set() } = {}) {
     const pinnedAt = new Map(pinned.map((id, i) => [id, i]));
     const popularAt = new Map(popular.map((id, i) => [id, i]));
     const excludedIds = new Set(exclude);
     const wantedSports = new Set(sports);
+    const unwantedSports = new Set(excludeSports);
+    /** The setting that leaves a league out, or null. */
+    const excludedBy = (league, listName) => {
+        if (league.tier === 'pinned') return null;
+        if (excludedIds.has(league.id)) return 'TOP_EXCLUDE_LEAGUES';
+        if (unwantedSports.has(league.sportId)) return 'TOP_EXCLUDE_SPORTS';
+        if (excludeEsports && (esportSport(league.sport) ? !wantedSports.has(league.sportId) : esportLeague(league.name, listName))) {
+            return 'TOP_EXCLUDE_SPORTS=esports';
+        }
+        return wantedSports.size && !wantedSports.has(league.sportId) ? 'TOP_SPORTS' : null;
+    };
     const byId = new Map();
     for (const e of events) {
         if (e.leagueId === null || e.leagueId === undefined) continue;
@@ -156,7 +194,7 @@ export function rankLeagues(events, { names = {}, sportSequences = new Map(), co
         const tier = pinnedAt.has(league.id) ? 'pinned' : popularAt.has(league.id) ? 'popular' : demoted ? 'demoted' : 'ranked';
         const reason = { pinned: 'TOP_LEAGUES', popular: "the site's popular leagues", demoted, ranked: null }[tier];
         const out = { ...league, tier, reason, score, parts: { ...parts, kept: keptBonus }, sequences, depth, bets, nextKickoffMs: league.matches[0]?.kickoffMs ?? null };
-        const why = tier === 'pinned' ? null : excludedIds.has(league.id) ? 'TOP_EXCLUDE_LEAGUES' : wantedSports.size && !wantedSports.has(league.sportId) ? 'TOP_SPORTS' : null;
+        const why = excludedBy(out, listName);
         if (why) excluded.push({ ...out, excludedBy: why });
         else ranked.push(out);
     }

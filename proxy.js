@@ -1746,6 +1746,7 @@ app.get('/health', (req, res) => {
             settings: {
                 maxMatches: config.TOP_MATCHES, days: config.TOP_DAYS_MS / 86_400_000, everyMin: config.TOP_REFRESH_MS / 60_000,
                 pinned: config.TOP_LEAGUES, excluded: config.TOP_EXCLUDE_LEAGUES, sports: config.TOP_SPORTS,
+                excludedSports: config.TOP_EXCLUDE_SPORTS, excludeEsports: config.TOP_EXCLUDE_ESPORTS,
             },
             refresher: {
                 runs: topRun.runs, running: topRun.running, lastRunAt: iso(topRun.lastRunAt), lastOkAt: iso(topRun.lastOkAt), nextAt: iso(topRun.nextAt),
@@ -2524,7 +2525,10 @@ async function refreshTop() {
     const events = upcomingEvents(merged).filter((e) => e.kickoffMs !== null && e.kickoffMs > now && e.kickoffMs <= now + config.TOP_DAYS_MS);
     const { ranked, excluded } = rankLeagues(events, {
         names: known, sportSequences: topSignals.sportSequences, countrySequences: known.countrySequences, popular: topSignals.popular,
-    }, { pinned: config.TOP_LEAGUES, exclude: config.TOP_EXCLUDE_LEAGUES, sports: config.TOP_SPORTS, kept: top.leagueIds() });
+    }, {
+        pinned: config.TOP_LEAGUES, exclude: config.TOP_EXCLUDE_LEAGUES, sports: config.TOP_SPORTS,
+        excludeSports: config.TOP_EXCLUDE_SPORTS, excludeEsports: config.TOP_EXCLUDE_ESPORTS, kept: top.leagueIds(),
+    });
     const selection = selectTop(ranked, config.TOP_MATCHES);
     top.update({ ...selection, ranked, excluded, names: known, listAt: list.storedAt });
     return {
@@ -2724,7 +2728,8 @@ app.get('/api/top', async (req, res) => {
 // GET /api/top/leagues?all=1   -> how the top feed ranked the leagues (top.js): { updatedAt, listsAt, stale, maxMatches, matches,
 // weights, total, leagues: [{ rank, id, name, sportId, sport, countryId, country, tier, reason, score, parts, sequences,
 // depth, bets, matches, selected, complete, nextKickoff }] } - the leagues in the feed, best first. all=1 adds the
-// leagues that did not fit, then the ones the settings leave out (rank null, excludedBy: TOP_EXCLUDE_LEAGUES / TOP_SPORTS).
+// leagues that did not fit, then the ones the settings leave out (rank null, excludedBy: TOP_EXCLUDE_LEAGUES,
+// TOP_EXCLUDE_SPORTS, TOP_EXCLUDE_SPORTS=esports or TOP_SPORTS).
 app.get('/api/top/leagues', (req, res) => {
     if (!config.TOP_ENABLED) return topOff(res);
     const all = flagParam(req.query.all);
@@ -2837,8 +2842,11 @@ server = app.listen(PORT, HOST, async (err) => {
             : '[results] RESULTS_REFRESH_MINUTES=0: results get the names of the lists the session pages and /api/matches load, only');
     }
     if (config.TOP_ENABLED) {
+        const topLeftOut = [config.TOP_EXCLUDE_ESPORTS ? 'e-sports' : null, config.TOP_EXCLUDE_SPORTS.length ? `sports ${config.TOP_EXCLUDE_SPORTS.join(', ')}` : null]
+            .filter(Boolean).join(' and ');
         log(`[top] up to ${config.TOP_MATCHES} matches of the best leagues, kicking off within ${config.TOP_DAYS_MS / 86_400_000} days, chosen again every `
-            + `${config.TOP_REFRESH_MS / 60_000} min (TOP_REFRESH_MINUTES)${config.TOP_LEAGUES.length ? `, leagues ${config.TOP_LEAGUES.join(', ')} first` : ''}; `
+            + `${config.TOP_REFRESH_MS / 60_000} min (TOP_REFRESH_MINUTES)${config.TOP_LEAGUES.length ? `, leagues ${config.TOP_LEAGUES.join(', ')} first` : ''}`
+            + `${topLeftOut ? `, leaving out ${topLeftOut} (TOP_EXCLUDE_SPORTS)` : ''}; `
             + `kept in ${relative(config.TOP_FILE)}${topOnDisk ? ` (${topOnDisk.matches} matches read back, saved ${topOnDisk.savedAt})` : ''}`);
         log(TOP_ODDS
             ? `[top] their main odds: at most ${config.TOP_ODDS_CALLS_PER_MIN} price calls a minute (TOP_ODDS_CALLS_PER_MIN), ten matches a call, `

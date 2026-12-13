@@ -102,6 +102,18 @@ export function loadConfig(env = process.env) {
     const TOP_EXCLUDE_LEAGUES = ids('TOP_EXCLUDE_LEAGUES', 'league ids');
     const both = TOP_LEAGUES.filter((id) => TOP_EXCLUDE_LEAGUES.includes(id));
     if (both.length) throw new ConfigError(`league ${both.join(', ')} is in both TOP_LEAGUES and TOP_EXCLUDE_LEAGUES - keep it in one of them`);
+    const TOP_SPORTS = ids('TOP_SPORTS', 'sport ids');
+    // Sport ids, and the word "esports" for every e-sport the site lists (top.js isEsports) - the default; off or none: no sport.
+    const excludeSports = raw('TOP_EXCLUDE_SPORTS') ?? 'esports';
+    const sportTokens = /^(off|none)$/i.test(excludeSports) ? null : excludeSports.split(',').map((s) => s.trim()).filter(Boolean);
+    if (sportTokens && (!sportTokens.length || sportTokens.some((s) => !/^(\d{1,15}|e-?sports)$/i.test(s) || Number(s) === 0))) {
+        throw new ConfigError(`TOP_EXCLUDE_SPORTS=${excludeSports} is invalid: expected esports and/or sport ids, separated by commas, `
+            + 'e.g. esports,48242 (off: leave no sport out)');
+    }
+    const TOP_EXCLUDE_ESPORTS = Boolean(sportTokens?.some((s) => /^e-?sports$/i.test(s)));
+    const TOP_EXCLUDE_SPORTS = [...new Set((sportTokens ?? []).filter((s) => /^\d+$/.test(s)).map(Number))];
+    const bothSports = TOP_SPORTS.filter((id) => TOP_EXCLUDE_SPORTS.includes(id));
+    if (bothSports.length) throw new ConfigError(`sport ${bothSports.join(', ')} is in both TOP_SPORTS and TOP_EXCLUDE_SPORTS - keep it in one of them`);
 
     // Target (deploy/README.md, "Changing target"): the site, the page every session loads, and the base that
     // /api/fetch endpoints are appended to. The settings they replaced must not linger in proxy.env.
@@ -257,7 +269,9 @@ export function loadConfig(env = process.env) {
         TOP_DAYS_MS: number('TOP_DAYS', 14, { min: 0, above: true, max: 60 }) * 86_400_000, // matches kicking off within this
         TOP_LEAGUES,         // league ids that come first, in this order (whatever their sport)
         TOP_EXCLUDE_LEAGUES, // league ids never in the feed
-        TOP_SPORTS: ids('TOP_SPORTS', 'sport ids'), // only these sports (none: every sport)
+        TOP_SPORTS,          // only these sports (none: every sport); an e-sport listed here is taken all the same
+        TOP_EXCLUDE_SPORTS,  // sport ids never in the feed
+        TOP_EXCLUDE_ESPORTS, // no e-sports in the feed: TOP_EXCLUDE_SPORTS has "esports" (the default)
         // How often (jittered) the leagues are ranked and the matches chosen again, from the site's lists (each read at most
         // once a minute, through the cache)
         TOP_REFRESH_MS: number('TOP_REFRESH_MINUTES', 2, { min: 0, above: true, max: 60 }) * 60_000,

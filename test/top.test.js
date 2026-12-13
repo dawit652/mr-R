@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-    KEPT_BONUS, ODDS_AGES, POPULAR_LEAGUES_FORM, TopFeed, WEIGHTS, demotedFor, oddsTargetMs, popularLeaguesOf, rankLeagues, selectTop,
+    KEPT_BONUS, ODDS_AGES, POPULAR_LEAGUES_FORM, TopFeed, WEIGHTS, demotedFor, isEsports, oddsTargetMs, popularLeaguesOf, rankLeagues, selectTop,
 } from '../top.js';
 import { formEncode } from '../odds.js';
 
@@ -122,6 +122,49 @@ test('whole leagues, best first, while they fit; the earliest matches of the nex
     assert.deepEqual([...chosen], [[10, { selected: 2, complete: true }], [20, { selected: 2, complete: false }]]);
     assert.equal(selectTop(ranked, 100).matches.length, 6);
     assert.equal(selectTop([], 10).matches.length, 0);
+});
+
+test('e-sports: by the sport names the site gives (12 Dec 2026), and by league names for e-sports filed under a real sport', () => {
+    const esports = ['E-Sports', 'Electronic sports', 'CS:GO', 'Counter-Strike: GO (CS:GO)', 'Dota 2', 'DOTA 2', 'LOL', 'League of Legends (LoL)',
+        'Hearthstone (HS)', 'Heroes of the Storm (HotS)', 'King of Glory (KoG)', 'NBA 2K', 'NBA2k', 'Overwatch (Owatch)', 'Rocket League (Rocket L)',
+        'StarCraft (SC)', 'Starcraft Broodwar', 'StarCraft 2 (SC2)', 'Rainbow Six (R6)', 'Artifact', 'Warcraft III (W3:TFT)', 'FIFA',
+        'Call of Duty (COD)', 'Smite', 'Fortnite', 'PUBG', 'E-Tennis', 'E-Ice hockey', 'E-Volleyball', 'Valorant', 'Street Fighter V (SF5)',
+        'E-Football', 'E-Basketball', 'World of Warcraft (W.o.W)', 'World of Tanks (W.o.T)'];
+    for (const sport of esports) assert.equal(isEsports({ sport }), true, sport);
+    const sports = ['Football', 'Basketball', 'Ice Hockey', 'Tennis', 'Volleyball', 'Handball', 'Table Tennis', 'Darts', 'Snooker', 'Baseball',
+        'American Football', 'Rugby Union', 'Cricket', 'Futsal', 'Beach Football', 'Gaelic football', 'Ball Hockey', 'Fighting', 'Mixed Martial Arts',
+        'Boxing', 'Chess', 'Poker', 'Fantasy Duels', 'Extreme sport', 'Formula 1', 'Virtual Football', 'Virtual Sports'];
+    for (const sport of sports) assert.equal(isEsports({ sport }), false, sport);
+    assert.equal(isEsports({ sport: 'Football', league: 'Esoccer Battle - 8 mins play' }), true);
+    assert.equal(isEsports({ sport: 'Basketball', listName: 'Ebasketball H2H GG League - 4x5mins' }), true);
+    for (const league of ['FIFA World Cup', 'Elite League', 'Eredivisie', 'EFL Cup', 'Euroleague', 'Esiliiga', 'Beach Football World Cup']) {
+        assert.equal(isEsports({ sport: 'Football', league }), false, league);
+    }
+    assert.equal(isEsports(), false);
+});
+
+test('TOP_EXCLUDE_SPORTS: sports by id, e-sports by name; a pinned league, or an e-sport listed in TOP_SPORTS, is taken all the same', () => {
+    const names = { sports: new Map([[6046, 'Football'], [250, 'Counter-Strike: GO (CS:GO)'], [282, 'Valorant'], [154830, 'Volleyball']]) };
+    const events = [
+        event(1, 10, 5), // football
+        event(2, 20, 5, { sportId: 250 }), // CS:GO
+        event(3, 30, 5, { sportId: 282 }), // Valorant
+        event(4, 40, 5, { league: 'Esoccer Battle - 8 mins play' }), // an e-sport's league in football's list
+        event(5, 50, 5, { sportId: 154830 }), // volleyball
+    ];
+    const rank = (options) => {
+        const { ranked, excluded } = rankLeagues(events, { names }, options);
+        return [ranked.map((l) => l.id).sort((a, b) => a - b), excluded.map((l) => [l.id, l.excludedBy]).sort((a, b) => a[0] - b[0])];
+    };
+    const ES = 'TOP_EXCLUDE_SPORTS=esports';
+    assert.deepEqual(rank({ excludeEsports: true }), [[10, 50], [[20, ES], [30, ES], [40, ES]]]);
+    assert.deepEqual(rank({ excludeEsports: true, excludeSports: [154830], pinned: [30] }), [[10, 30], [[20, ES], [40, ES], [50, 'TOP_EXCLUDE_SPORTS']]],
+        'a pinned league is taken whatever its sport');
+    assert.deepEqual(rank({ excludeEsports: true, sports: [250, 6046] }), [[10, 20], [[30, ES], [40, ES], [50, 'TOP_SPORTS']]],
+        'CS:GO named in TOP_SPORTS is taken; football named there does not bring the e-soccer league back');
+    const all = rankLeagues(events, { names }, {});
+    assert.deepEqual([all.ranked.length, all.excluded.length], [5, 0], 'off: every league ranked');
+    assert.equal(all.ranked.find((l) => l.id === 40).tier, 'demoted', 'the e-soccer league still last, as before');
 });
 
 test('the feed: a selection comes in with change numbers, in rank order; one that changes nothing changes no version', () => {

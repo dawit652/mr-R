@@ -41,7 +41,8 @@ const fixture = (i, status) => ({
 // (England, Austria) and /pc/AD024 the league catalogue (one league twice, and La Liga, which has no match). What the
 // top feed (top.js) ranks leagues by: each match's odd count (AH) and bet count (AL) by league (MERIBETS_LEAGUE_COUNTS),
 // the operator's order of sports (/pc/AD016: football 1, volleyball none) and countries (/pc/AD023: England 2, Austria
-// none), and its popular leagues (POST /pc/AD032: none, as on the site, until setMeribetsPopular).
+// none), and its popular leagues (POST /pc/AD032: none, as on the site, until setMeribetsPopular). setMeribetsExtra adds
+// matches to the pre-match lists, and sport names to /pc/AD017/1, until it is called again with none.
 export const MERIBETS_API_PATH = '/api/meribets';
 export const MERIBETS_FOOTBALL = 6046;
 export const MERIBETS_FOOTBALL_MATCHES = 20;
@@ -124,8 +125,11 @@ function meribetsPrices(event, { live = false, all = false } = {}) {
     return prices;
 }
 
-/** /pc/AD009/<sport>: football's pre-match list (6046) or every other sport's (0); without `sport`, every match of both. */
-function meribetsPrematchList(nowMs, sport = null) {
+/**
+ * /pc/AD009/<sport>: football's pre-match list (6046) or every other sport's (0); without `sport`, every match of both.
+ * `extra` (setMeribetsExtra): more matches, in the site's shape but for the kickoff - { inHours, ...AA-AT }.
+ */
+function meribetsPrematchList(nowMs, sport = null, extra = []) {
     const data = {};
     const count = MERIBETS_FOOTBALL_MATCHES + MERIBETS_OTHER_MATCHES;
     for (let i = 0; i < count; i++) {
@@ -140,6 +144,7 @@ function meribetsPrematchList(nowMs, sport = null) {
     }
     data[23387260] = { AA: 23387260, AB: MERIBETS_FOOTBALL, AC: 22109, AE: 1, AI: nowMs + 200 * 86_400_000, AJ: true, AQ: 'World Cup 2027', AT: 'World Cup. Outright' };
     data[31999999] = { AA: 31999999, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: nowMs - 1_800_000, AJ: false, AQ: 'Started', AR: 'Already', AT: 'League 564' };
+    for (const { inHours, ...e } of extra) data[e.AA] = { AE: 1, AJ: false, ...e, AI: nowMs + inHours * 3_600_000 };
     const wanted = Object.entries(data).filter(([, e]) => sport === null || (e.AB === MERIBETS_FOOTBALL) === (sport === MERIBETS_FOOTBALL));
     return { Status: 1, Data: Object.fromEntries(wanted) };
 }
@@ -234,6 +239,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         badForms: 0,           // POSTs whose form the mock meribets key did not open, or not in the site's encoding
         meribetsFootball: true, // false: football's pre-match list answers Status 0, as the site might while it offers no football
         meribetsPopular: [],   // what POST /pc/AD032 lists: the site's popular leagues ({ AC league, AD sequence, ... })
+        meribetsExtra: { matches: [], sports: {} }, // more pre-match matches, and their sports' names (setMeribetsExtra)
         feedRequests: 0,       // subscribeToSports requests received
         lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
@@ -335,9 +341,10 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             case '/api/hold': return undefined; // never answered: a connection the page keeps open
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
             case `${MERIBETS_API_PATH}/pc/AD009/${MERIBETS_FOOTBALL}`:
-                return send(200, state.meribetsFootball ? meribetsPrematchList(Date.now(), MERIBETS_FOOTBALL) : { Status: 0, Data: null });
-            case `${MERIBETS_API_PATH}/pc/AD009/0`: return send(200, meribetsPrematchList(Date.now(), 0));
-            case `${MERIBETS_API_PATH}/pc/AD017/1`: return send(200, { Status: 1, Data: { [MERIBETS_FOOTBALL]: 'Football', [MERIBETS_VOLLEYBALL]: 'Volleyball' } });
+                return send(200, state.meribetsFootball ? meribetsPrematchList(Date.now(), MERIBETS_FOOTBALL, state.meribetsExtra.matches) : { Status: 0, Data: null });
+            case `${MERIBETS_API_PATH}/pc/AD009/0`: return send(200, meribetsPrematchList(Date.now(), 0, state.meribetsExtra.matches));
+            case `${MERIBETS_API_PATH}/pc/AD017/1`:
+                return send(200, { Status: 1, Data: { [MERIBETS_FOOTBALL]: 'Football', [MERIBETS_VOLLEYBALL]: 'Volleyball', ...state.meribetsExtra.sports } });
             case `${MERIBETS_API_PATH}/pc/AD018/1`: return send(200, { Status: 1, Data: {} });
             case `${MERIBETS_API_PATH}/pc/AD019/1`: return send(200, { Status: 1, Data: MERIBETS_LEAGUE_NAMES });
             case `${MERIBETS_API_PATH}/pc/AD020/1`: return send(200, { Status: 1, Data: MERIBETS_TEAM_NAMES });
@@ -372,7 +379,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
             return send(400, { Status: 0, Message: 'unreadable form' });
         }
         state.forms.push({ path: endpoint, form });
-        const upcoming = meribetsPrematchList(Date.now()).Data;
+        const upcoming = meribetsPrematchList(Date.now(), null, state.meribetsExtra.matches).Data;
         const isUpcoming = (id) => upcoming[id] && !upcoming[id].AJ && upcoming[id].AE === 1;
         switch (endpoint) {
             case '/pc/AD028': {
@@ -491,6 +498,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setFeedMode: (mode) => { state.feedMode = mode; },
         setMeribetsFootball: (on) => { state.meribetsFootball = on; },
         setMeribetsPopular: (leagues) => { state.meribetsPopular = leagues; },
+        // More pre-match matches ({ inHours, AA id, AB sport, AC league, AD country, AT league name, ... }) and sport names ({ id: name })
+        setMeribetsExtra: ({ matches = [], sports = {} } = {}) => { state.meribetsExtra = { matches, sports }; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         // A text frame to every open socket - e.g. a SignalR record, as meribets' socket sends them ({...}\x1e)
         sendSocketText: (text) => { for (const socket of upgraded) if (!socket.destroyed) socket.write(wsFrame(1, Buffer.from(text))); },

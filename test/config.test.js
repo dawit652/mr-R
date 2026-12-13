@@ -32,7 +32,7 @@ test('defaults match the documented values', () => {
     assert.equal(c.TOP_ENABLED, true);
     assert.equal(c.TOP_MATCHES, 1600);
     assert.equal(c.TOP_DAYS_MS, 14 * 86_400_000);
-    assert.deepEqual([c.TOP_LEAGUES, c.TOP_EXCLUDE_LEAGUES, c.TOP_SPORTS], [[], [], []]);
+    assert.deepEqual([c.TOP_LEAGUES, c.TOP_EXCLUDE_LEAGUES, c.TOP_SPORTS, c.TOP_EXCLUDE_SPORTS, c.TOP_EXCLUDE_ESPORTS], [[], [], [], [], true]);
     assert.equal(c.TOP_REFRESH_MS, 2 * 60_000);
     assert.equal(c.TOP_ODDS_CALLS_PER_MIN, 10);
     assert.equal(c.TOP_ODDS_AGE_SCALE, 1);
@@ -126,6 +126,20 @@ test('the top feed: on for meribets only; league and sport ids in order, each on
         assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
     }
     assert.throws(() => loadConfig({ TOP_LEAGUES: '5,6', TOP_EXCLUDE_LEAGUES: '6' }), /league 6 is in both TOP_LEAGUES and TOP_EXCLUDE_LEAGUES/);
+    // TOP_EXCLUDE_SPORTS: e-sports by default; sport ids, with or without esports; off for none.
+    const sports = (value) => {
+        const x = loadConfig({ TOP_EXCLUDE_SPORTS: value });
+        return [x.TOP_EXCLUDE_SPORTS, x.TOP_EXCLUDE_ESPORTS];
+    };
+    assert.deepEqual(sports(' esports , 48242,48242'), [[48242], true]);
+    assert.deepEqual(sports('E-Sports'), [[], true]);
+    assert.deepEqual(sports('48242'), [[48242], false], 'a list of your own replaces the default: add esports to keep them out');
+    assert.deepEqual(sports('off'), [[], false]);
+    assert.deepEqual(sports(''), [[], true], 'empty: the default');
+    for (const value of ['x', ',', '0', 'esports,1.5', 'sports']) {
+        assert.throws(() => loadConfig({ TOP_EXCLUDE_SPORTS: value }), /TOP_EXCLUDE_SPORTS=.* is invalid: expected esports and\/or sport ids/, value);
+    }
+    assert.throws(() => loadConfig({ TOP_SPORTS: '6046,250', TOP_EXCLUDE_SPORTS: 'esports,250' }), /sport 250 is in both TOP_SPORTS and TOP_EXCLUDE_SPORTS/);
 });
 
 test('target settings that would point somewhere unintended are rejected', () => {

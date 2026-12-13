@@ -917,12 +917,12 @@ const revalidate = (url, etag) => new Promise((resolve, reject) => {
 async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
     console.log("\n===== mock: the top feed - the best leagues' upcoming matches, their odds kept fresh (GET /api/top, /api/top/leagues) =====");
     const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
-    // Volleyball's league pinned; League 566 the site's popular one; League 565 left out; 19 matches: 10 + 6 + 3 of League 564.
-    // Odds at 60 calls a minute; the lists kept 10 minutes (CACHE_TTL_SCALE=10), so the mock's kickoffs (relative to each
-    // call) stay put while this runs.
+    // Volleyball's league pinned - kept though volleyball is left out (TOP_EXCLUDE_SPORTS) -; League 566 the site's popular
+    // one; League 565 left out; 19 matches: 10 + 6 + 3 of League 564. Odds at 60 calls a minute; the lists kept 10 minutes
+    // (CACHE_TTL_SCALE=10), so the mock's kickoffs (relative to each call) stay put while this runs.
     const env = {
         ...direct, TARGET_API_BASE: apiBase, STATE_DIR: path.join(tmp, 'top'), TOP_ENABLED: 'on', ODDS_ENABLED: 'on', MATCHES_ENABLED: 'off',
-        RESULTS_ENABLED: 'off', TOP_MATCHES: '19', TOP_LEAGUES: '1421', TOP_EXCLUDE_LEAGUES: '565', TOP_REFRESH_MINUTES: '0.05',
+        RESULTS_ENABLED: 'off', TOP_MATCHES: '19', TOP_LEAGUES: '1421', TOP_EXCLUDE_LEAGUES: '565', TOP_EXCLUDE_SPORTS: 'esports,154830', TOP_REFRESH_MINUTES: '0.05',
         TOP_ODDS_CALLS_PER_MIN: '60', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', CACHE_TTL_SCALE: '10',
     };
     // Counted from before the start: the mock's counters are shared by every scenario of a run.
@@ -931,6 +931,14 @@ async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
     const forms = (endpoint) => upstream.state.forms.slice(formsBefore).filter((f) => f.path === endpoint).map((f) => f.form);
     const idsOf = (form) => form.split('&').map((part) => Number(part.split('=')[1]));
     upstream.setMeribetsPopular([{ AA: 97257, AB: MERIBETS_FOOTBALL, AC: 566, AD: 1, AE: 'England', AF: 'League 566' }]);
+    // Two e-sports, which TOP_EXCLUDE_SPORTS=esports leaves out: League 3001 by its sport's name (CS:GO; no country, as
+    // the site lists some e-sports), League 3002 by its own - filed under football in England, as the site files e-soccer.
+    const esport = (id, sport, league, name, extra = {}) => ({ inHours: 1.5, AA: id, AB: sport, AC: league, AT: name, AQ: `Home ${id}`, AR: `Away ${id}`, AH: 60, AL: 9, ...extra });
+    upstream.setMeribetsExtra({
+        matches: [esport(33_000_001, 250, 3001, 'ESL Pro League'), esport(33_000_002, 250, 3001, 'ESL Pro League', { inHours: 2.5 }),
+            esport(33_000_003, MERIBETS_FOOTBALL, 3002, 'Esoccer Battle - 8 mins play', { AD: 97257 })],
+        sports: { 250: 'CS:GO' },
+    });
     const first = launch('top-1', ports.instances[11], env, { ipc: true });
     let c = client(first.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (TOP_ENABLED=on, TOP_MATCHES=19, TOP_LEAGUES=1421, TOP_EXCLUDE_LEAGUES=565)')) return first.kill();
@@ -959,8 +967,12 @@ async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
         + `which comes first all the same; volleyball has no place in the operator's order (sport part ${leagues.body?.leagues?.[0]?.parts?.sport})`);
     const all = await c.json('/api/top/leagues?all=1');
     const left = all.leagues?.find((l) => l.id === 565);
-    check(all.total === 4 && left?.excludedBy === 'TOP_EXCLUDE_LEAGUES' && left.rank === null && left.selected === 0,
+    check(all.total === 6 && left?.excludedBy === 'TOP_EXCLUDE_LEAGUES' && left.rank === null && left.selected === 0,
         `?all=1 adds League 565, left out by ${left?.excludedBy}`);
+    const esports = (all.leagues ?? []).filter((l) => l.excludedBy === 'TOP_EXCLUDE_SPORTS=esports').sort((a, b) => a.id - b.id);
+    check(JSON.stringify(esports.map((l) => [l.id, l.sport, l.name, l.matches, l.rank, l.selected]))
+        === JSON.stringify([[3001, 'CS:GO', 'ESL Pro League', 2, null, 0], [3002, 'Football', 'Esoccer Battle - 8 mins play', 1, null, 0]]),
+    `...and the e-sports, left out by TOP_EXCLUDE_SPORTS=esports: ${esports.map((l) => `${l.sport}: ${l.name} (${l.matches})`).join(', ') || 'none'}`);
 
     section('the matches: league by league, by kickoff, with their main odds');
     const feed = await c.get('/api/top');
@@ -1001,6 +1013,9 @@ async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
     await sleep(3000);
     health = await c.json('/health');
     const t = health.top;
+    check(JSON.stringify(t?.settings?.excludedSports) === '[154830]' && t.settings.excludeEsports === true
+        && /leaving out e-sports and sports 154830 \(TOP_EXCLUDE_SPORTS\)/.test(first.log()),
+        `TOP_EXCLUDE_SPORTS=esports,154830: in /health settings and the startup log; volleyball's pinned league still in (above)`);
     check(t?.matches === 19 && t.odds?.priced === 19 && t.odds.withMarkets === 19 && t.odds.overdue === 0 && t.stale === false && t.refresher?.lastError === null,
         `/health top: ${t?.matches} matches, ${t?.odds?.priced} priced, ${t?.odds?.overdue} overdue, stale ${t?.stale}, refresher error ${JSON.stringify(t?.refresher?.lastError)}`);
     check(t?.oddsKeeper?.calls === 2 && t.oddsKeeper.failures === 0 && t.oddsKeeper.waitingFor === 'matches due' && forms('/pc/AD028').length === 2,
@@ -1036,6 +1051,7 @@ async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
     check(before.reset === true && before.total === 12 && before.matches?.length === 12 && before.removed?.length === 0,
         `?since=<the first run's next> -> reset ${before.reset}: the whole feed (${before.matches?.length} matches) - a place from before a restart can't be trusted`);
     second.kill();
+    upstream.setMeribetsExtra();
 }
 
 async function mockBackoff({ upstream, launch, direct, ports }) {
