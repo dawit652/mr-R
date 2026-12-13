@@ -26,8 +26,9 @@
 // Odds: each match's main markets, main line only (POST /pc/AD028, ten matches a call as the site asks), asked for again
 // as they age - the nearer the kickoff, the sooner: within an hour of it every 2 minutes, within 6 hours every 5, a day
 // 15, three days 30, later every 60 (times TOP_ODDS_AGE_SCALE). proxy.js makes one call every 60/TOP_ODDS_CALLS_PER_MIN
-// seconds at most, for the ten matches most overdue - topped up with ones half way there, so that no call goes out
-// half empty - and none while there is nothing to ask. A match whose call failed waits apart from the others.
+// seconds at most, for the ten matches most overdue - those kicking off within the hour first, then the ones never
+// priced - topped up with ones half way there, so that no call goes out half empty, and none while there is nothing
+// to ask. A match whose call failed waits apart from the others.
 import fs from 'node:fs';
 import path from 'node:path';
 import { NO_SEQUENCE, matchView, namedEvent } from './matches.js';
@@ -49,6 +50,7 @@ const RETRY_MAX_MS = 30 * 60_000;
 export const ODDS_AGES = Object.freeze([
     [3_600_000, 2 * 60_000], [6 * 3_600_000, 5 * 60_000], [24 * 3_600_000, 15 * 60_000], [72 * 3_600_000, 30 * 60_000], [Infinity, 60 * 60_000],
 ]);
+const URGENT_MS = ODDS_AGES[0][0]; // a due match kicking off within this goes before every other (due)
 const FILE_FORMAT = 1;
 
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
@@ -326,8 +328,11 @@ export class TopFeed {
 
     /**
      * The `batch` matches whose prices are most overdue (their age over the age their kickoff allows), topped up with
-     * ones half way there; none when no match is overdue - then no call is worth making. Never-priced matches first,
-     * then the nearest kickoffs. A match whose last call failed waits RETRY_MS, doubling with each failure.
+     * ones half way there; none when no match is overdue - then no call is worth making. Due matches kicking off within
+     * the hour come first: the prices just before kickoff matter most, and a first round of 1600 matches takes 15-20
+     * minutes, in which they would otherwise wait behind matches days away (seen on meribets, 13 Dec 2026). Then the
+     * never-priced, then the most overdue; the nearest kickoffs first. A match whose last call failed waits RETRY_MS,
+     * doubling with each failure.
      */
     due(now = this.now(), batch = BATCH) {
         const candidates = [];
@@ -335,13 +340,16 @@ export class TopFeed {
         for (const entry of this.entries.values()) {
             if (entry.kickoffMs !== null && entry.kickoffMs <= now) continue;
             if (entry.fails && now - entry.triedAt < Math.min(RETRY_MS * 2 ** (entry.fails - 1), RETRY_MAX_MS)) continue;
-            const ratio = entry.oddsAt ? (now - entry.oddsAt) / oddsTargetMs(entry.kickoffMs === null ? null : entry.kickoffMs - now, this.oddsAgeScale) : Infinity;
+            const toKickoff = entry.kickoffMs === null ? null : entry.kickoffMs - now;
+            const ratio = entry.oddsAt ? (now - entry.oddsAt) / oddsTargetMs(toKickoff, this.oddsAgeScale) : Infinity;
             if (ratio < FILL_RATIO) continue;
             overdue ||= ratio >= 1;
-            candidates.push({ entry, ratio });
+            const urgent = ratio >= 1 && toKickoff !== null && toKickoff <= URGENT_MS;
+            candidates.push({ entry, ratio, urgent });
         }
         if (!overdue) return [];
-        candidates.sort((a, b) => b.ratio - a.ratio || byKickoff(a.entry, b.entry)); // NaN (both never priced) -> by kickoff
+        // NaN (both never priced) -> by kickoff
+        candidates.sort((a, b) => b.urgent - a.urgent || b.ratio - a.ratio || byKickoff(a.entry, b.entry));
         return candidates.slice(0, batch).map((c) => c.entry.id);
     }
 

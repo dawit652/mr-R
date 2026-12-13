@@ -341,7 +341,8 @@ an hour of kickoff they are renewed every 2 minutes, within 6 hours every 5, wit
 three days every 30, and after that hourly. `TOP_ODDS_AGE_SCALE` multiplies these times.
 
 - The odds keeper makes at most `TOP_ODDS_CALLS_PER_MIN` (10) calls a minute, each for the ten matches most
-  overdue. It makes none while no match is overdue.
+  overdue: first those kicking off within the hour, then the ones never priced, then the rest. It makes none
+  while no match is overdue.
 - It gives way to the calls of the proxy's readers. It waits while the 403/429 gate is closed or the circuit
   is open, and after failed calls it waits longer (doubling, up to 10 minutes).
 - With 1600 matches, the first round takes 160 calls: 16 minutes at 10 a minute. Until a match's turn comes,

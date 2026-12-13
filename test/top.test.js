@@ -219,6 +219,17 @@ test('prices are asked for the most overdue matches first, ten at a time, topped
     assert.notEqual(feed.due(c.t)[0], 1, 'after a second failure, two minutes');
 });
 
+test('a due match kicking off within the hour goes before the never-priced ones: prices just before kickoff matter most', () => {
+    const c = clock();
+    const events = [event(1, 10, 0.5), ...Array.from({ length: 20 }, (_, i) => event(i + 2, 20, 30 + i))]; // one soon, 20 a day+ away
+    const feed = feedOf(events, { c });
+    const first = feed.due(c.t);
+    assert.deepEqual(first, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    feed.setOdds(first, new Map(first.map((id) => [id, prices(id)])), { marketNames });
+    c.t += 2.5 * MIN; // match 1 past its 2 minutes, and eleven matches still never priced
+    assert.deepEqual(feed.due(c.t), [1, 11, 12, 13, 14, 15, 16, 17, 18, 19], 'match 1 first, though the never-priced alone would fill the call');
+});
+
 test('prices: main markets, main line only, named; each match asked for gets a change number', () => {
     const c = clock();
     const feed = feedOf([event(1, 10, 5), event(2, 10, 6)], { c });
