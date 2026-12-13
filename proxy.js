@@ -17,8 +17,9 @@ import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 import { ResultsBook, resultsSourceOf } from './results.js';
 import {
-    COUNTRIES_PATH, COUNTRY_NAMES_PATH, EVENT_PREMATCH, LEAGUES_PATH, LEAGUE_NAMES_PATH, MATCH_LIST_PATHS, SPORTS_LIST_PATH, SPORT_NAMES_PATH,
-    TEAM_NAMES_PATH, countriesOf, leagueCatalogue, leaguesOf, listEvent, listEvents, mergeLists, namesOf, sequencesOf, upcomingEvents, upcomingMatches,
+    COUNTRIES_PATH, COUNTRY_NAMES_PATH, EVENT_PREMATCH, LEAGUES_PATH, LEAGUE_NAMES_PATH, SPORTS_LIST_PATH, SPORT_NAMES_PATH, TEAM_NAMES_PATH,
+    FOOTBALL, countriesOf, isReadSport, leagueCatalogue, leaguesOf, listEvent, listEvents, matchListPaths, mergeLists, namesOf, sequencesOf, upcomingEvents,
+    upcomingMatches,
 } from './matches.js';
 import {
     ALL_ODDS_PATH, BATCH, FORM_TYPE, KEYS_PATH, LIVE_ALL_ODDS_PATH, LIVE_LIST_PATH, MAIN_ODDS_PATH, MARKET_NAMES_PATH,
@@ -127,7 +128,7 @@ const cookieStore = new CookieStore({
 });
 const cookiesOnDisk = cookieStore.load();
 const feed = new FeedState({ refreshMs: config.FEED_REFRESH_MS, timeoutMs: config.FEED_TIMEOUT_MS, staleMs: config.FEED_STALE_MS });
-const results = new ResultsBook({ keepMs: config.RESULTS_KEEP_MS, file: config.RESULTS_ENABLED ? config.RESULTS_FILE : null, logger });
+const results = new ResultsBook({ keepMs: config.RESULTS_KEEP_MS, file: config.RESULTS_ENABLED ? config.RESULTS_FILE : null, sports: config.SPORTS, logger });
 const resultsOnDisk = results.load();
 const top = new TopFeed({ file: config.TOP_ENABLED ? config.TOP_FILE : null, oddsAgeScale: config.TOP_ODDS_AGE_SCALE, logger });
 const topOnDisk = top.load(); // served at once, marked stale until the first selection of this run
@@ -1733,6 +1734,7 @@ app.get('/health', (req, res) => {
             websocket: s ? { ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now) } : null,
         },
         feed: { ...feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }), pageSpeaksIt: s ? feedReady(s) : null },
+        sports: { read: config.SPORTS ?? 'all', lists: MATCH_LISTS }, // SPORTS: the only sports in any answer, and the lists asked for
         results: {
             ...results.snapshot({ enabled: config.RESULTS_ENABLED }),
             refresher: config.RESULTS_ENABLED && config.RESULTS_REFRESH_MS ? {
@@ -2013,8 +2015,8 @@ app.get('/api/ws/messages', async (req, res) => {
 // GET /api/results?since=<next>&sport=<id>   -> finished matches the session pages saw end (results.js), oldest change
 // first: { next, reset, more, results }. Pass `next` back as `since` for what changed since; a result comes again when
 // it gets names it was missing or the site corrects its score. Country, league and team names as the site shows them,
-// from the name lists the results refresher (or /api/matches, /api/leagues) last read. Reads what was collected - no
-// upstream call.
+// from the name lists the results refresher (or /api/matches, /api/leagues) last read. Only the sports read (SPORTS).
+// Reads what was collected - no upstream call.
 app.get('/api/results', (req, res) => {
     const since = intParam(req.query.since, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
     const limit = intParam(req.query.limit, { min: 1, max: 5000, fallback: 500 });
@@ -2022,6 +2024,7 @@ app.get('/api/results', (req, res) => {
     if ([since, limit, sportId].some(Number.isNaN)) {
         return res.status(400).json({ error: 'since must be a whole number (next of the previous answer), sport a sport id (football: 6046), limit 1-5000' });
     }
+    if (sportNotRead(res, sportId)) return;
     if (!config.RESULTS_ENABLED) return res.status(404).json({ error: 'results are off (RESULTS_ENABLED=off)' });
     const page = results.read({ since, limit, sportId, names: latestNames });
     res.json({ ...page, lastUpdateAt: iso(results.lastUpdateAt) });
@@ -2064,8 +2067,19 @@ function sendCacheHeaders(res, info) {
     if (PROXY_MODE !== 'direct' && info.via) res.set('X-Proxy', info.via);
 }
 
-/** The site's pre-match lists (football's, then every other sport's: matches.js), through the cache, in that order. */
-const prematchLists = ({ fresh = false, deadline }) => Promise.all(MATCH_LIST_PATHS.map((path) => cachedApi(resolveApiUrl(path), { fresh, deadline })));
+/** The site's pre-match lists that hold the sports read (SPORTS - football's alone by default: matches.js matchListPaths). */
+const MATCH_LISTS = matchListPaths(config.SPORTS);
+/** Those lists, through the cache, in the site's order (football's, then every other sport's). */
+const prematchLists = ({ fresh = false, deadline }) => Promise.all(MATCH_LISTS.map((path) => cachedApi(resolveApiUrl(path), { fresh, deadline })));
+/** What SPORTS reads, for errors and the log: "football", "sport 48242", "sports 6046, 48242" or "every sport". */
+const SPORTS_READ = config.SPORTS === null ? 'every sport'
+    : config.SPORTS.length > 1 ? `sports ${config.SPORTS.join(', ')}` : config.SPORTS[0] === FOOTBALL ? 'football' : `sport ${config.SPORTS[0]}`;
+/** A sport asked for that mr-r does not read: answers 400 and returns true. */
+function sportNotRead(res, sportId) {
+    if (sportId === null || isReadSport(sportId, config.SPORTS)) return false;
+    res.status(400).json({ error: `mr-r reads only ${SPORTS_READ} (SPORTS): sport ${sportId} is in no answer` });
+    return true;
+}
 
 // The site's name lists (matches.js): what each one is read into, once per cached copy - the team names are 157 KB.
 const NAME_LISTS = [
@@ -2115,13 +2129,13 @@ async function siteNames(deadline) {
     return names;
 }
 
-/** The pre-match lists merged (matches.js mergeLists): { merged, list } - `list` for the cache headers (combined). */
+/** The pre-match lists merged (matches.js mergeLists), the sports read only: { merged, list } - `list` for the cache headers (combined). */
 async function mergedPrematch({ fresh, deadline }) {
     const lists = await prematchLists({ fresh, deadline });
     try {
-        return { merged: mergeLists(lists.map((answer) => entryJson(answer.entry))), list: combined(lists) };
+        return { merged: mergeLists(lists.map((answer) => entryJson(answer.entry)), config.SPORTS), list: combined(lists) };
     } catch (err) {
-        throw new HttpError(502, `${err.message} - the site's lists: ${MATCH_LIST_PATHS.map((path) => `/api/fetch?endpoint=${path}`).join(', ')}`);
+        throw new HttpError(502, `${err.message} - the site's lists: ${MATCH_LISTS.map((path) => `/api/fetch?endpoint=${path}`).join(', ')}`);
     }
 }
 
@@ -2129,7 +2143,8 @@ async function mergedPrematch({ fresh, deadline }) {
 // { updatedAt, total, leagues: [{ id, name, sportId, sport, countryId, country, matches, nextKickoff }] }, by sport,
 // then country, then league name. From the same cached lists as /api/matches, with the site's league and country
 // names. &all=1 adds every other league the site knows (its league catalogue, /pc/AD024) with matches 0 - which sport
-// and country they belong to the site does not say (null), so a sport or country asked for leaves them out.
+// and country they belong to the site does not say (null), so a sport or country asked for leaves them out, and so does
+// SPORTS unless it is all (only the sports read are in any answer).
 app.get('/api/leagues', async (req, res) => {
     if (!config.MATCHES_ENABLED) return res.status(404).json({ error: 'upcoming matches and leagues are off (MATCHES_ENABLED=off)' });
     const [sportId, countryId] = ['sport', 'country'].map((name) => intParam(req.query[name], { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null }));
@@ -2137,11 +2152,12 @@ app.get('/api/leagues', async (req, res) => {
     if ([sportId, countryId].some(Number.isNaN) || all === null) {
         return res.status(400).json({ error: 'sport and country must be ids (football: 6046), all 1 or 0' });
     }
+    if (sportNotRead(res, sportId)) return;
     const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     try {
         const names = siteNames(deadline);
         const { merged, list } = await mergedPrematch({ fresh: wantsFresh(req), deadline });
-        const leagues = leaguesOf(merged, await names, { all, sportId, countryId });
+        const leagues = leaguesOf(merged, await names, { all: all && config.SPORTS === null, sportId, countryId });
         sendCacheHeaders(res, list);
         res.json({ updatedAt: iso(list.storedAt), total: leagues.length, leagues });
     } catch (err) {
@@ -2152,8 +2168,8 @@ app.get('/api/leagues', async (req, res) => {
 // GET /api/matches?sport=<id>&league=<id>&country=<id>&from=<time>&to=<time>&limit=&offset=   -> meribets' upcoming
 // matches (matches.js), by kickoff: { updatedAt, total, offset, more, sports, matches }, each with its country and its
 // league and team names as the site shows them. Every match unless a limit is given (limit=1-MAX_MATCHES). The site's
-// two pre-match lists (football's and the rest), each asked for at most once a minute (CACHE_RULES), merged; the
-// filters pick from them. Times: ISO 8601 or epoch milliseconds.
+// pre-match lists of the sports read (SPORTS: football's alone by default; all: football's and the rest), each asked
+// for at most once a minute (CACHE_RULES), merged; the filters pick from them. Times: ISO 8601 or epoch milliseconds.
 // &odds=1 adds each match's main markets as GET /api/odds gives them (`markets`, [] without prices; &lines=all for every
 // line, not only the main one) and `oddsUpdatedAt`, for at most MAX_ODDS_MATCHES matches: limit then defaults to 20.
 app.get('/api/matches', async (req, res) => {
@@ -2171,6 +2187,7 @@ app.get('/api/matches', async (req, res) => {
             error: `sport, league and country must be ids (football: 6046), limit 1-${withOdds ? `${MAX_ODDS_MATCHES} with odds=1` : MAX_MATCHES}, offset 0 or more`,
         });
     }
+    if (sportNotRead(res, sportId)) return;
     const fromMs = timeParam(req.query.from);
     const toMs = timeParam(req.query.to);
     if (Number.isNaN(fromMs) || Number.isNaN(toMs)) {
@@ -2214,7 +2231,7 @@ const refresher = { runs: 0, running: false, lastRunAt: 0, lastOkAt: 0, lastErro
 async function refreshResults() {
     const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     const sources = [
-        ...MATCH_LIST_PATHS.map((path) => ({ path, read: cachedApi(resolveApiUrl(path), { deadline }) })),
+        ...MATCH_LISTS.map((path) => ({ path, read: cachedApi(resolveApiUrl(path), { deadline }) })),
         // POSTed as the site's live page asks for it, and maybe answered encrypted: fetchApi decrypts it.
         { path: LIVE_LIST_PATH, read: postToSite(LIVE_LIST_PATH, {}, { deadline }) },
     ];
@@ -2341,14 +2358,14 @@ async function marketNames(deadline) {
 }
 
 const eventsOf = new WeakMap(); // cache entry of a match list -> Map(id -> matches.js listEvent), null for no list
-/** A cached match list's matches by id - null when the site's answer is no list. */
+/** A cached match list's matches of the sports read (SPORTS) by id - null when the site's answer is no list. */
 function eventsById(entry) {
     if (!eventsOf.has(entry)) {
         let byId = new Map();
         try {
             for (const raw of listEvents(entryJson(entry))) {
                 const e = listEvent(raw);
-                if (e) byId.set(e.id, e);
+                if (e && isReadSport(e.sportId, config.SPORTS)) byId.set(e.id, e);
             }
         } catch {
             byId = null; // not JSON, or not a list (Status other than 1)
@@ -2394,7 +2411,8 @@ const matchView = (id, e) => ({
 // GET /api/odds?ids=<id>,<id>,...&lines=main|all   -> the main markets of up to MAX_ODDS_MATCHES upcoming matches, as the
 // site's match lists show them (POST /pc/AD028, BATCH matches a call): { updatedAt, matches: [{ id, sportId, leagueId,
 // league, countryId, home, away, kickoff, markets }], missing } - `missing`: the ids the site has no prices for (not
-// upcoming, or none yet). A market: { id, name, lines: [{ line, main, selections: [{ id, typeId, name, price, open }] }] },
+// upcoming, or none yet), and - reading only some sports (SPORTS) - those that are no upcoming match of theirs, which the
+// site is not asked for. A market: { id, name, lines: [{ line, main, selections: [{ id, typeId, name, price, open }] }] },
 // only its main line unless lines=all. Prices are kept 30s (CACHE_RULES); &fresh=1 asks again.
 app.get('/api/odds', async (req, res) => {
     if (!config.ODDS_ENABLED) return oddsOff(res);
@@ -2406,13 +2424,16 @@ app.get('/api/odds', async (req, res) => {
     }
     const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     try {
+        const upcomingRead = upcomingById(deadline);
+        // Without the lists (upstream trouble) which sport a match is can't be told: then every id is asked for.
+        const asked = config.SPORTS === null ? ids : await upcomingRead.then((byId) => (byId ? ids.filter((id) => byId.has(id)) : ids));
         const [odds, names, upcoming] = await Promise.all([
-            mainOdds(ids, { deadline, fresh: wantsFresh(req) }), marketNames(deadline), upcomingById(deadline),
+            asked.length ? mainOdds(asked, { deadline, fresh: wantsFresh(req) }) : null, marketNames(deadline), upcomingRead,
         ]);
         const matches = [];
         const missing = [];
         for (const id of ids) {
-            const prices = odds.byEvent.get(id);
+            const prices = odds?.byEvent.get(id);
             if (!prices?.length) {
                 missing.push(id);
                 continue;
@@ -2420,8 +2441,8 @@ app.get('/api/odds', async (req, res) => {
             const e = upcoming?.get(id);
             matches.push({ ...matchView(id, e), markets: eventMarkets(prices, { marketNames: names, home: e?.home, away: e?.away, lines }) });
         }
-        sendCacheHeaders(res, odds);
-        res.json({ updatedAt: iso(odds.storedAt), matches, missing });
+        if (odds) sendCacheHeaders(res, odds);
+        res.json({ updatedAt: iso(odds?.storedAt), matches, missing });
     } catch (err) {
         sendError(res, err);
     }
@@ -2429,7 +2450,8 @@ app.get('/api/odds', async (req, res) => {
 
 // GET /api/odds/<id>?lines=all|main&live=1|0   -> every market of one match: { updatedAt, live, match, markets }. An
 // upcoming match is asked for by POST /pc/AD029, a live one by GET /lc/AD029/<id> (kept 5s); which one it is comes from
-// the match lists (live=1 / live=0 says it instead). 404 when the site's lists, all of them read, have it as neither.
+// the match lists (live=1 / live=0 says it instead). 404 when the site's lists, all of them read, have it as neither -
+// reading only some sports (SPORTS), as neither of theirs: then the lists are read whatever live says.
 app.get('/api/odds/:id', async (req, res) => {
     if (!config.ODDS_ENABLED) return oddsOff(res);
     const id = intParam(req.params.id, { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: NaN });
@@ -2442,17 +2464,21 @@ app.get('/api/odds/:id', async (req, res) => {
     const fresh = wantsFresh(req);
     try {
         const names = marketNames(deadline);
-        const upcoming = live === true ? null : await upcomingById(deadline);
+        const bySport = config.SPORTS !== null; // which sport the match is comes from the lists
+        const upcoming = live === true && !bySport ? null : await upcomingById(deadline);
         let match = upcoming?.get(id) ?? null;
         let isLive = live ?? (match ? match.state !== null && match.state !== EVENT_PREMATCH : null);
-        if (isLive !== false) { // live, started, or not in the pre-match list: the live list has it, or names it
+        if (isLive !== false || (bySport && !match)) { // live, started, or not in the pre-match list: the live list has it, or names it
             const current = await liveById(deadline);
             const liveMatch = current?.get(id) ?? null;
-            if (liveMatch) [match, isLive] = [liveMatch, true];
-            else if (isLive === null) {
-                if (upcoming && current) {
-                    return res.status(404).json({ error: `the site lists no upcoming or live match ${id} - GET /api/matches lists the upcoming ones` });
-                }
+            if (liveMatch) {
+                match = liveMatch;
+                isLive = live ?? true;
+            } else if (!match && upcoming && current) {
+                return res.status(404).json({
+                    error: `the site lists no upcoming or live match ${id}${bySport ? ` of ${SPORTS_READ} (SPORTS)` : ''} - GET /api/matches lists the upcoming ones`,
+                });
+            } else if (isLive === null) {
                 isLive = false; // a list missing, so it might be in that one: ask as for an upcoming match
             }
         }
@@ -2705,6 +2731,7 @@ app.get('/api/top', async (req, res) => {
                 + 'offset 0 or more (not with since), odds 1 or 0, order rank or kickoff',
         });
     }
+    if (sportNotRead(res, sportId)) return;
     if (odds && !TOP_ODDS) return res.status(404).json({ error: 'the top feed keeps no odds (ODDS_ENABLED=off or TOP_ODDS_CALLS_PER_MIN=0): ask with odds=0' });
     top.expire();
     const stale = topStale();
@@ -2812,6 +2839,12 @@ server = app.listen(PORT, HOST, async (err) => {
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);
+    if (config.MATCHES_ENABLED || config.ODDS_ENABLED || config.RESULTS_ENABLED || config.TOP_ENABLED) {
+        const lists = `the site's list${MATCH_LISTS.length > 1 ? 's' : ''} ${MATCH_LISTS.join(', ')}`;
+        log(config.SPORTS === null ? `[sports] every sport (SPORTS=all): ${lists}`
+            : `[sports] ${SPORTS_READ} only (SPORTS=${config.SPORTS.join(',')}): ${lists}${MATCH_LISTS.length === 1 && config.SPORTS.includes(FOOTBALL)
+                ? " - the other sports' list is never asked for" : ''}; matches of other sports are dropped from the live list, and no answer has one`);
+    }
     const seconds = (ms) => (ms >= 3_600_000 ? `${ms / 3_600_000}h` : ms >= 60_000 ? `${ms / 60_000}min` : `${ms / 1000}s`);
     if (CACHE_RULES.length) log(`[cache] cached by rule: ${CACHE_RULES.map((r) => `${r.prefix}* for ${seconds(r.ttlMs)}`).join(', ')}`);
     else log('[cache] no rule for the sports endpoint yet - set CACHE_SPORTS_PREFIX once node scripts/discover.js has found it');

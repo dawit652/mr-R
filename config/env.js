@@ -102,7 +102,22 @@ export function loadConfig(env = process.env) {
     const TOP_EXCLUDE_LEAGUES = ids('TOP_EXCLUDE_LEAGUES', 'league ids');
     const both = TOP_LEAGUES.filter((id) => TOP_EXCLUDE_LEAGUES.includes(id));
     if (both.length) throw new ConfigError(`league ${both.join(', ')} is in both TOP_LEAGUES and TOP_EXCLUDE_LEAGUES - keep it in one of them`);
+    // The sports mr-r reads from the site (matches.js matchListPaths): football (6046) by default, so the site's football
+    // list alone; sport ids, or all for every sport (both lists). A match of another sport is in no answer.
+    const sportsSetting = raw('SPORTS') ?? '6046';
+    let SPORTS = null;
+    if (!/^all$/i.test(sportsSetting)) {
+        const items = sportsSetting.split(',').map((s) => s.trim()).filter(Boolean);
+        if (!items.length || items.some((s) => !/^\d{1,15}$/.test(s) || Number(s) === 0)) {
+            throw new ConfigError(`SPORTS=${sportsSetting} is invalid: expected sport ids separated by commas (football is 6046), or all`);
+        }
+        SPORTS = [...new Set(items.map(Number))];
+    }
     const TOP_SPORTS = ids('TOP_SPORTS', 'sport ids');
+    const unread = SPORTS ? TOP_SPORTS.filter((id) => !SPORTS.includes(id)) : [];
+    if (unread.length) {
+        throw new ConfigError(`TOP_SPORTS has sport ${unread.join(', ')}, which mr-r does not read (SPORTS=${SPORTS.join(',')}) - add it to SPORTS, or SPORTS=all`);
+    }
     // Sport ids, and the word "esports" for every e-sport the site lists (top.js isEsports) - the default; off or none: no sport.
     const excludeSports = raw('TOP_EXCLUDE_SPORTS') ?? 'esports';
     const sportTokens = /^(off|none)$/i.test(excludeSports) ? null : excludeSports.split(',').map((s) => s.trim()).filter(Boolean);
@@ -256,6 +271,8 @@ export function loadConfig(env = process.env) {
         // How often (jittered) the site's match lists and names are read while results are on, so that every match has
         // its names when it ends - the session page alone loads only the lists of the pages it shows (0 = never)
         RESULTS_REFRESH_MS: number('RESULTS_REFRESH_MINUTES', 5, { min: 0, max: 24 * 60 }) * 60_000,
+        // The sports read from meribets' match lists, for every answer (null: every sport) - football's id by default
+        SPORTS,
         // Upcoming matches and leagues from meribets' pre-match lists (matches.js, GET /api/matches, GET /api/leagues): its
         // API, so on by default only for it
         MATCHES_ENABLED: flag('MATCHES_ENABLED', MERIBETS),
@@ -269,7 +286,7 @@ export function loadConfig(env = process.env) {
         TOP_DAYS_MS: number('TOP_DAYS', 14, { min: 0, above: true, max: 60 }) * 86_400_000, // matches kicking off within this
         TOP_LEAGUES,         // league ids that come first, in this order (whatever their sport)
         TOP_EXCLUDE_LEAGUES, // league ids never in the feed
-        TOP_SPORTS,          // only these sports (none: every sport); an e-sport listed here is taken all the same
+        TOP_SPORTS,          // only these sports (none: every sport read); an e-sport listed here is taken all the same
         TOP_EXCLUDE_SPORTS,  // sport ids never in the feed
         TOP_EXCLUDE_ESPORTS, // no e-sports in the feed: TOP_EXCLUDE_SPORTS has "esports" (the default)
         // How often (jittered) the leagues are ranked and the matches chosen again, from the site's lists (each read at most

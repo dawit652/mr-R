@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    MATCH_LIST_PATHS, NO_SEQUENCE, countriesOf, leagueCatalogue, leaguesOf, listEvent, listEvents, matchView, mergeLists, namedEvent, namesOf,
-    sequencesOf, sportNamesOf, upcomingEvents, upcomingMatches,
+    MATCH_LIST_PATHS, NO_SEQUENCE, countriesOf, isReadSport, leagueCatalogue, leaguesOf, listEvent, listEvents, matchListPaths, matchView, mergeLists,
+    namedEvent, namesOf, sequencesOf, sportNamesOf, upcomingEvents, upcomingMatches,
 } from '../matches.js';
 
 // Shapes as meribets sent them on 12 Dec 2026 (pc/AD009/6046, lc/AD009, pc/AD017/1 - AD020, pc/AD023, pc/AD024): a
@@ -62,6 +62,23 @@ test('the pre-match lists are merged as the site merges them: by id, the later l
     assert.equal(mergeLists([{ Status: 0, Data: null }, rest]).Data.length, 2); // football's refused: the rest still comes
     assert.throws(() => mergeLists([{ Status: 0 }, { Status: 2, Data: {} }]), /answered no match list \(Status 0\)/);
     assert.throws(() => mergeLists([]), /answered no match list \(Status null\)/);
+});
+
+test('SPORTS: only the lists that hold the sports read are asked for, and only their matches are kept', () => {
+    assert.deepEqual(matchListPaths(), ['/pc/AD009/6046', '/pc/AD009/0'], 'null: every sport, both lists');
+    assert.deepEqual(matchListPaths([6046]), ['/pc/AD009/6046'], "football only: never the other sports' list");
+    assert.deepEqual(matchListPaths([154830]), ['/pc/AD009/0']);
+    assert.deepEqual(matchListPaths([154830, 6046]), ['/pc/AD009/6046', '/pc/AD009/0'], "in the site's order");
+    assert.equal(isReadSport(154830, null), true);
+    assert.equal(isReadSport(154830, [6046]), false);
+    assert.equal(isReadSport(null, [6046]), false, 'a match of no known sport is of none read');
+    const football = { Status: 1, Data: { 31447632: list.Data[31447632] } };
+    const rest = { Status: 1, Data: [list.Data[31447633], { ...list.Data[31447634], AB: 6046 }, { AA: 31447699, AQ: 'No sport', AR: 'Given' }] };
+    const ids = (sports) => mergeLists([football, rest], sports).Data.map((e) => e.AA).sort();
+    assert.deepEqual(ids([6046]), [31447632, 31447634], "football, whichever list it came in; volleyball's and the sportless match left out");
+    assert.deepEqual(ids([154830]), [31447633]);
+    assert.deepEqual(ids(null), [31447632, 31447633, 31447634, 31447699]);
+    assert.deepEqual(mergeLists([football], [154830]), { Status: 1, Data: [] }, 'a list of none of them reads as an empty list, not as no list');
 });
 
 test('sport names come from /pc/AD017/<language>', () => {

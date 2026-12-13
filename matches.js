@@ -1,9 +1,11 @@
 // Upcoming matches (GET /api/matches) and leagues (GET /api/leagues): meribets' pre-match lists, every match not started
 // yet - football in a list of its own, GET /pc/AD009/6046, every other sport in GET /pc/AD009/0. Its pages ask for both
 // and merge them (its scripts of 12 Dec 2026: bindPrematchEvents([6046, 0]), the football list only while the site
-// offers football), and so does mergeLists. The matches are read into plain fields, with the display names of the
-// site's name lists (below). proxy.js asks for the lists through the session page like /api/fetch does, and caches
-// them (CACHE_RULES), so however often /api/matches is read, the site gets each list once a minute at most.
+// offers football), and so does mergeLists. mr-r reads only the sports of its SPORTS setting - football by default,
+// so only football's list is asked for (matchListPaths) - and keeps only their matches (mergeLists). The matches are
+// read into plain fields, with the display names of the site's name lists (below). proxy.js asks for the lists through
+// the session page like /api/fetch does, and caches them (CACHE_RULES), so however often /api/matches is read, the site
+// gets each list once a minute at most.
 //
 // What the site answers (12 Dec 2026, decoded from its own scripts; test/matches.test.js). Answers come in the
 // `{ Status: 1, Data }` envelope and are read defensively - anything else reads as no list, or as no names:
@@ -48,6 +50,20 @@ export const EVENT_FINISHED = 3;
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
 const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const int = (v) => (Number.isSafeInteger(Number(v)) && v !== null && v !== '' ? Number(v) : null);
+
+/** Whether a sport is one of `sports` (sport ids; null: every sport). */
+export const isReadSport = (sportId, sports = null) => sports === null || sports.includes(sportId);
+
+/**
+ * The pre-match lists that hold the matches of `sports` (sport ids; null: every sport), in the site's order: football's
+ * when football is one of them, every other sport's when another one is.
+ */
+export function matchListPaths(sports = null) {
+    const [football, others] = MATCH_LIST_PATHS;
+    if (sports === null) return [football, others];
+    return [...(sports.includes(FOOTBALL) ? [football] : []), ...(sports.some((id) => id !== FOOTBALL) ? [others] : [])];
+}
+
 const isAnswer = (body) => body?.Status === 1 && Boolean(body.Data) && typeof body.Data === 'object';
 const notAList = (body) => new Error(`the site answered no match list (Status ${JSON.stringify(body?.Status ?? null)})`);
 
@@ -73,9 +89,10 @@ export function listEvents(body) {
 /**
  * Match lists as one, merged as the site's pages merge theirs: by event id, a later list's copy of an event replacing an
  * earlier one's. An answer that is no list (Status other than 1) is left out, as the pages leave it out; throws when
- * none of them is one. The result reads like a list: { Status: 1, Data: [events] }.
+ * none of them is one. Only the events of `sports` are kept (sport ids; null: every sport). The result reads like a
+ * list: { Status: 1, Data: [events] }.
  */
-export function mergeLists(bodies) {
+export function mergeLists(bodies, sports = null) {
     const byId = new Map();
     let refused = null;
     let lists = 0;
@@ -87,7 +104,7 @@ export function mergeLists(bodies) {
         lists++;
         for (const e of listEvents(body)) {
             const id = int(e?.AA);
-            if (id !== null) byId.set(id, e);
+            if (id !== null && isReadSport(int(e.AB), sports)) byId.set(id, e);
         }
     }
     if (!lists) throw notAList(refused);

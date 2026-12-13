@@ -197,6 +197,37 @@ test('a file written before team ids and countries still loads, and its results 
     assert.deepEqual([r.id, r.country, r.homeId, r.home, r.awayId, r.away, r.score, r.seq], [31878897, 'Italy', null, 'Foggia', null, 'Team Altamura', '1:0', 4]);
 });
 
+test('SPORTS: results of the sports read only - another sport\'s match, once a list shows it, never gets one', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-r-results-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'results.json');
+    const { b } = book(t, { sports: [6046], file });
+    b.takeApi('/pc/AD017/1', sportNames);
+    // A result that comes before any list showed its match: kept, but not shown while its sport is not known.
+    b.takeSocket(updates([finished(31447631, '2:0', '2:0'), finished(31823207, '3:0', '3:0')]));
+    assert.deepEqual(b.read().results, []);
+    assert.equal(b.snapshot({ enabled: true }).ofUnknownSport, 2);
+    b.takeApi('/lc/AD009', liveList); // Foggia (football) is live, VBK Klagenfurt (volleyball) too
+    b.takeApi('/pc/AD009/6046', prematchList);
+    b.takeSocket(updates([finished(31878897, '3:3', '3:3'), finished(31823207, '3:1', '3:1')]));
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.sport, r.home]).sort(), [[31447631, 'Football', 'Manchester City'], [31878897, 'Football', 'Foggia']],
+        "the football results, one named once its list came; the volleyball match's result dropped, and its later one never made");
+    assert.equal(b.events.has(31823207), false, 'the other sport\'s match is not kept among the events');
+    assert.equal(b.snapshot({ enabled: true }).results, 2);
+    assert.equal(b.snapshot({ enabled: true }).ofUnknownSport, 0);
+    assert.deepEqual(b.read({ sportId: 154830 }).results, []);
+    b.save();
+    // A file from a run that read every sport: on load, results of another sport are left out.
+    const { b: all } = book(t, { file });
+    all.load();
+    all.takeApi('/lc/AD009', liveList);
+    all.takeSocket(updates([finished(31823207, '3:0', '3:0')]));
+    all.save({ force: true });
+    const { b: footballOnly } = book(t, { sports: [6046], file });
+    assert.deepEqual(footballOnly.load(), { file, results: 2 });
+    assert.deepEqual(footballOnly.read().results.map((r) => r.id).sort(), [31447631, 31878897]);
+});
+
 test('the snapshot for /health', (t) => {
     const { b } = book(t);
     b.takeApi('/lc/AD009', liveList);

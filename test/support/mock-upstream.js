@@ -42,7 +42,7 @@ const fixture = (i, status) => ({
 // top feed (top.js) ranks leagues by: each match's odd count (AH) and bet count (AL) by league (MERIBETS_LEAGUE_COUNTS),
 // the operator's order of sports (/pc/AD016: football 1, volleyball none) and countries (/pc/AD023: England 2, Austria
 // none), and its popular leagues (POST /pc/AD032: none, as on the site, until setMeribetsPopular). setMeribetsExtra adds
-// matches to the pre-match lists, and sport names to /pc/AD017/1, until it is called again with none.
+// matches to the pre-match lists (live ones to the live list), and sport names to /pc/AD017/1, until called again with none.
 export const MERIBETS_API_PATH = '/api/meribets';
 export const MERIBETS_FOOTBALL = 6046;
 export const MERIBETS_FOOTBALL_MATCHES = 20;
@@ -127,7 +127,8 @@ function meribetsPrices(event, { live = false, all = false } = {}) {
 
 /**
  * /pc/AD009/<sport>: football's pre-match list (6046) or every other sport's (0); without `sport`, every match of both.
- * `extra` (setMeribetsExtra): more matches, in the site's shape but for the kickoff - { inHours, ...AA-AT }.
+ * `extra` (setMeribetsExtra): more matches, in the site's shape but for the kickoff - { inHours, ...AA-AT } - but for
+ * the live ones ({ live: true }), which are in the live list instead.
  */
 function meribetsPrematchList(nowMs, sport = null, extra = []) {
     const data = {};
@@ -144,7 +145,7 @@ function meribetsPrematchList(nowMs, sport = null, extra = []) {
     }
     data[23387260] = { AA: 23387260, AB: MERIBETS_FOOTBALL, AC: 22109, AE: 1, AI: nowMs + 200 * 86_400_000, AJ: true, AQ: 'World Cup 2027', AT: 'World Cup. Outright' };
     data[31999999] = { AA: 31999999, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: nowMs - 1_800_000, AJ: false, AQ: 'Started', AR: 'Already', AT: 'League 564' };
-    for (const { inHours, ...e } of extra) data[e.AA] = { AE: 1, AJ: false, ...e, AI: nowMs + inHours * 3_600_000 };
+    for (const { inHours, live, ...e } of extra) if (!live) data[e.AA] = { AE: 1, AJ: false, ...e, AI: nowMs + inHours * 3_600_000 };
     const wanted = Object.entries(data).filter(([, e]) => sport === null || (e.AB === MERIBETS_FOOTBALL) === (sport === MERIBETS_FOOTBALL));
     return { Status: 1, Data: Object.fromEntries(wanted) };
 }
@@ -400,7 +401,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                 const now = Date.now();
                 const live = (id, home, away) => ({ AA: id, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: now - 1_800_000, AJ: false, AQ: home, AR: away, AT: 'League 564' });
                 // Answered encrypted, as the site may answer its POSTs: only the proxy, with the key, reads it.
-                const list = { Status: 1, Data: [live(31999999, 'Started', 'Already'), live(MERIBETS_LIVE_MATCH, 'Live Home', 'Live Away')] };
+                const extra = state.meribetsExtra.matches.filter((m) => m.live).map(({ inHours, live: _, ...e }) => ({ AE: 2, AJ: false, ...e, AI: now + inHours * 3_600_000 }));
+                const list = { Status: 1, Data: [live(31999999, 'Started', 'Already'), live(MERIBETS_LIVE_MATCH, 'Live Home', 'Live Away'), ...extra] };
                 res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-type': 'Encrypted', 'access-control-expose-headers': 'X-Type', ...cors });
                 return res.end(sealed(JSON.stringify(list)));
             }
@@ -498,7 +500,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setFeedMode: (mode) => { state.feedMode = mode; },
         setMeribetsFootball: (on) => { state.meribetsFootball = on; },
         setMeribetsPopular: (leagues) => { state.meribetsPopular = leagues; },
-        // More pre-match matches ({ inHours, AA id, AB sport, AC league, AD country, AT league name, ... }) and sport names ({ id: name })
+        // More matches ({ inHours, AA id, AB sport, AC league, AD country, AT league name, ...; live: true for the live list }) and sport names ({ id: name })
         setMeribetsExtra: ({ matches = [], sports = {} } = {}) => { state.meribetsExtra = { matches, sports }; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         // A text frame to every open socket - e.g. a SignalR record, as meribets' socket sends them ({...}\x1e)

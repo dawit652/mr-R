@@ -112,7 +112,7 @@ test("meribets' pages, API host, results, matches and odds are the defaults only
 test('the top feed: on for meribets only; league and sport ids in order, each once; a league never both pinned and excluded', () => {
     assert.equal(loadConfig({ TARGET_ORIGIN: 'https://pissbett1.com' }).TOP_ENABLED, false);
     const set = loadConfig({
-        TOP_MATCHES: '200', TOP_DAYS: '3', TOP_LEAGUES: '566, 545,566', TOP_EXCLUDE_LEAGUES: '13301', TOP_SPORTS: '6046,48242', TOP_REFRESH_MINUTES: '0.5',
+        SPORTS: 'all', TOP_MATCHES: '200', TOP_DAYS: '3', TOP_LEAGUES: '566, 545,566', TOP_EXCLUDE_LEAGUES: '13301', TOP_SPORTS: '6046,48242', TOP_REFRESH_MINUTES: '0.5',
         TOP_ODDS_CALLS_PER_MIN: '0', TOP_ODDS_AGE_SCALE: '0.5', TOP_FILE: 'x/t.json', TOP_ENABLED: 'off',
     });
     assert.deepEqual([set.TOP_ENABLED, set.TOP_MATCHES, set.TOP_DAYS_MS, set.TOP_REFRESH_MS, set.TOP_ODDS_CALLS_PER_MIN, set.TOP_ODDS_AGE_SCALE],
@@ -139,7 +139,22 @@ test('the top feed: on for meribets only; league and sport ids in order, each on
     for (const value of ['x', ',', '0', 'esports,1.5', 'sports']) {
         assert.throws(() => loadConfig({ TOP_EXCLUDE_SPORTS: value }), /TOP_EXCLUDE_SPORTS=.* is invalid: expected esports and\/or sport ids/, value);
     }
-    assert.throws(() => loadConfig({ TOP_SPORTS: '6046,250', TOP_EXCLUDE_SPORTS: 'esports,250' }), /sport 250 is in both TOP_SPORTS and TOP_EXCLUDE_SPORTS/);
+    assert.throws(() => loadConfig({ SPORTS: '6046,250', TOP_SPORTS: '6046,250', TOP_EXCLUDE_SPORTS: 'esports,250' }),
+        /sport 250 is in both TOP_SPORTS and TOP_EXCLUDE_SPORTS/);
+});
+
+test('SPORTS: football by default; sport ids, each once, or all; TOP_SPORTS only of the sports read', () => {
+    assert.deepEqual(loadConfig({}).SPORTS, [6046]);
+    assert.deepEqual(loadConfig({ SPORTS: '' }).SPORTS, [6046], 'empty: the default');
+    assert.deepEqual(loadConfig({ SPORTS: ' 6046, 48242,6046 ' }).SPORTS, [6046, 48242]);
+    assert.deepEqual(loadConfig({ SPORTS: '48242' }).SPORTS, [48242]);
+    assert.equal(loadConfig({ SPORTS: 'All' }).SPORTS, null, 'all: every sport');
+    for (const value of ['x', ',', '0', '6046,1.5', 'off', 'football']) {
+        assert.throws(() => loadConfig({ SPORTS: value }), /SPORTS=.* is invalid: expected sport ids separated by commas \(football is 6046\), or all/, value);
+    }
+    assert.deepEqual(loadConfig({ TOP_SPORTS: '6046' }).TOP_SPORTS, [6046]);
+    assert.throws(() => loadConfig({ TOP_SPORTS: '6046,48242' }), /TOP_SPORTS has sport 48242, which mr-r does not read \(SPORTS=6046\)/);
+    assert.deepEqual(loadConfig({ SPORTS: 'all', TOP_SPORTS: '48242' }).TOP_SPORTS, [48242]);
 });
 
 test('target settings that would point somewhere unintended are rejected', () => {

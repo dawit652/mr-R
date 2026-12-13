@@ -135,7 +135,8 @@ is a second, Digitain one): sessions load its pre-match page `/sport/pregame?vie
 comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
 
 - **GET, through `/api/fetch`:** the pre-match matches in two lists - `/pc/AD009/6046` football,
-  `/pc/AD009/0` every other sport (the site's pages ask for both) - and the names: `/pc/AD017/1`
+  `/pc/AD009/0` every other sport (the site's pages ask for both; mr-r asks for football's alone unless
+  `SPORTS` says otherwise, below) - and the names: `/pc/AD017/1`
   sports, `/pc/AD018/1` countries (empty for now), `/pc/AD019/1` leagues, `/pc/AD020/1` teams,
   `/pc/AD021/1` markets, `/lc/AD022/1` outcomes (`1` is English); `/pc/AD023` the country list,
   `/pc/AD024` every league the site knows (without sport or country) and `/pc/AD016` the sports - the last
@@ -157,8 +158,8 @@ comes from `https://api.meribets.com` (the default `TARGET_API_BASE`):
   `AQ` market, `AP` line, `AT` selection name with placeholders (`Over ({h})`, `{t1}`), `AE` line value,
   `AS` handicap, `AG` price, `AC`/`AD` market/selection open - the rest is in `odds.js`.
 - **No results anywhere** - no page, no API call: `GET /api/results` (below) collects them.
-- **Upcoming matches and leagues:** `GET /api/matches` and `GET /api/leagues` (below) serve both
-  pre-match lists with country, league and team names.
+- **Upcoming matches and leagues:** `GET /api/matches` and `GET /api/leagues` (below) serve the
+  pre-match lists - football's, by default - with country, league and team names.
   **Odds:** `GET /api/odds` (below) makes the encrypted price calls as the site's pages make them.
   **The best leagues:** `GET /api/top` (below) serves the upcoming matches of the best leagues, up to 1600,
   with their main odds kept fresh in the background.
@@ -167,10 +168,39 @@ Once it runs, watch `GET /health` for a while: sessions rebuilt every few minute
 `session.websocket.stale` mean the site's sockets stay quiet longer than `WS_STALE_SEC` (120) - raise
 it, or set 0.
 
+### Football only: SPORTS
+
+mr-r reads football only, unless `SPORTS` says otherwise. It asks the site for football's pre-match
+list (`/pc/AD009/6046`) and never for the other sports' list (`/pc/AD009/0`). The live list
+(`/lc/AD009`) holds every sport in one answer, so mr-r keeps its football matches and drops the rest.
+No answer has another sport:
+
+- **`/api/matches`, `/api/leagues`, `/api/top`:** football matches and leagues only. A request for
+  another sport (`sport=48242`) answers `400`. `/api/leagues?all=1` adds no catalogue leagues, because
+  the catalogue doesn't say which sport a league is.
+- **`/api/odds`:** odds of football matches only. An id that is no upcoming football match is
+  `missing`, and the site isn't asked for it. `/api/odds/<id>` of a match no list shows as football
+  answers `404`, even with `live=`.
+- **`/api/results`:** football results only. A result whose match no list has shown yet is kept but
+  not shown until a list shows it (`/health` counts these as `results.ofUnknownSport`). A result of
+  another sport is dropped.
+- **Passed on as the site sends them:** `/api/fetch` (any endpoint you ask for), `/api/ws/messages`
+  (the session page's socket) and the session page itself, which loads what a visitor's page loads.
+
+`SPORTS=6046,48242` reads football and basketball (`sportId` in `/api/matches` gives the ids): both
+lists are asked for, and only those two sports are kept. `SPORTS=all` reads every sport, as mr-r did
+before. `TOP_SPORTS` must be among `SPORTS`. `/health` shows the setting as `sports: { read, lists }`,
+and the startup log has a line for it:
+
+```
+[sports] football only (SPORTS=6046): the site's list /pc/AD009/6046 - the other sports' list is never asked for; matches of other sports are dropped from the live list, and no answer has one
+```
+
 ### Upcoming matches: GET /api/matches
 
-Every match meribets lists that has not started yet, from its own pre-match lists - football's
-(`/pc/AD009/6046`) and every other sport's (`/pc/AD009/0`), merged as the site's pages merge them - with
+Every football match meribets lists that has not started yet (`SPORTS`, above), from its own pre-match
+lists - football's (`/pc/AD009/6046`), and with `SPORTS=all` every other sport's (`/pc/AD009/0`) too, merged
+as the site's pages merge them - with
 the names the site shows: sports (`/pc/AD017/1`), countries (`/pc/AD018/1`, else the country list
 `/pc/AD023`), leagues (`/pc/AD019/1`, else the list's own league name) and teams (`/pc/AD020/1`, else
 the list's own team names). However often it is read, the proxy asks the site for each list at most
@@ -178,10 +208,11 @@ once a minute and for the names once an hour (the site itself reloads them hourl
 lists are cached 60 s and served up to 10 minutes old while the site is unavailable, the names up to
 24 hours (longer during a 403/429 pause, `PAUSE_STALE_MAX_MIN`). The filters pick from them. Should
 the site answer football's list with no list (as it might while it offers no football), the other
-sports still come; should a name list fail, the matches come with the names the lists themselves carry.
+sports still come when `SPORTS` reads them; should a name list fail, the matches come with the names the
+lists themselves carry.
 
 ```bash
-curl -s "127.0.0.1:8080/api/matches"                         # every upcoming match
+curl -s "127.0.0.1:8080/api/matches"                         # every upcoming match (of the sports read)
 curl -s "127.0.0.1:8080/api/matches?sport=6046&limit=50"     # the next 50 football matches
 curl -s "127.0.0.1:8080/api/matches?from=2026-12-13T00:00:00Z&to=2026-12-14T00:00:00Z"   # kicking off on 13 Dec (UTC)
 ```
@@ -230,7 +261,7 @@ curl -s "127.0.0.1:8080/api/leagues?all=1"               # and every other leagu
 - `sport=` and `country=` take ids. `all=1` adds every league of the site's catalogue (`/pc/AD024`,
   each league once) that has no upcoming match, after the others, with `matches: 0` - the site does
   not say which sport or country those belong to (`null`), so with `sport=` or `country=` they are
-  left out.
+  left out, and unless `SPORTS=all` (above) too.
 - `updatedAt` and `X-Cache` as for `/api/matches`; `&fresh=1` asks for the match lists again.
 
 ### Odds: GET /api/odds
@@ -248,7 +279,8 @@ curl -s "127.0.0.1:8080/api/odds/31719963"                  # every market of on
 
 `/api/odds?ids=` answers `{ updatedAt, matches, missing }`: each match as in `/api/matches` (`id`,
 `sportId`, `leagueId`, `league`, `countryId`, `home`, `away`, `kickoff`) with its `markets`; `missing`
-lists the ids the site has no prices for (not upcoming, or none yet). A market, with the prices the site
+lists the ids the site has no prices for (not upcoming, or none yet) and those that are no upcoming match
+of the sports read (`SPORTS`, above), which the site is not asked for. A market, with the prices the site
 gave for a match on 12 Dec 2026:
 
 ```json
@@ -271,7 +303,8 @@ gave for a match on 12 Dec 2026:
 - `/api/odds/<id>` answers `{ updatedAt, live, match, markets }` with every market and every line
   (`&lines=main` for the main ones). An upcoming match is asked for by `POST /pc/AD029`, a live one by
   `GET /lc/AD029/<id>`; which one it is comes from the site's lists (`&live=1` / `&live=0` says it
-  instead). `404` when it lists the match as neither.
+  instead). `404` when it lists the match as neither, or - reading only some sports - as neither of
+  theirs, whatever `live=` says.
 - Prices are kept 30 s (a live match's 5 s): repeating a call within that answers `X-Cache: HIT` without
   asking the site; `&fresh=1` asks again. While the site is unavailable, prices up to 5 minutes old (a live
   match's 30 s) are served (`X-Cache: STALE` with `X-Stale-Reason`). `/api/matches?odds=1` says how its
@@ -287,7 +320,7 @@ gave for a match on 12 Dec 2026:
 ### The best leagues: GET /api/top
 
 The upcoming matches of the site's best leagues, up to `TOP_MATCHES` (1600), with their main odds kept fresh
-in the background. It is served from memory: however often it is read, and by however many readers, reading
+in the background - of the sports mr-r reads, so football's by default (`SPORTS`, above). It is served from memory: however often it is read, and by however many readers, reading
 makes no call to the site. Which leagues are best is read from the site itself. The proxy ranks them again
 every `TOP_REFRESH_MINUTES` (2), from the same cached lists and names as `/api/matches`.
 
@@ -336,7 +369,8 @@ What is never taken:
 - **`TOP_EXCLUDE_SPORTS`:** these sports. By default it is `esports`: every e-sport the site lists,
   recognised by its name. On 12 Dec 2026 there were at least 30, among them CS:GO, Dota 2, League of Legends,
   Valorant, FIFA, E-Football and E-Basketball. It also covers e-sport leagues the site files under a real
-  sport ("Esoccer Battle" under football). Add sport ids after it, as `sportId` in `/api/top/leagues?all=1`
+  sport ("Esoccer Battle" under football) - all it leaves out while mr-r reads football only (`SPORTS`,
+  above). Add sport ids after it, as `sportId` in `/api/top/leagues?all=1`
   gives them: `esports,11` leaves boxing out too. A list without `esports` lets e-sports in, and `off` leaves
   no sport out.
 - **`TOP_SPORTS`, when set:** every sport not in it. An e-sport listed there is taken all the same.
@@ -424,8 +458,10 @@ loses none already seen.
 ends while mr-r is running. Matches that ended before it started, or while no session page was up -
 during a restart or a rebuild - are never known.
 
+Only the sports mr-r reads have results - football by default (`SPORTS`, above).
+
 Who played comes from the site's match lists. So that every match has its names when it ends, not
-only those of the pages the session page shows, the proxy reads both pre-match lists, the live list
+only those of the pages the session page shows, the proxy reads its pre-match lists, the live list
 and the name lists every `RESULTS_REFRESH_MINUTES` (5, with ±20% jitter; never two reads at once; the
 first once a session page is up), through the same cache as `/api/matches` - so it adds at most one
 call per list and minute, and none while the 403/429 gate is closed. `RESULTS_REFRESH_MINUTES=0`
@@ -692,7 +728,7 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 | `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
 | `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
 | `GET /api/matches?sport=<id>&from=<time>&to=<time>&odds=1` | Every upcoming match by kickoff, with sport, country, league and team names, and with `odds=1` their main odds ("Upcoming matches" above) |
-| `GET /api/leagues?sport=<id>&country=<id>&all=1` | The leagues with upcoming matches and their counts; `all=1` every league the site knows ("Leagues" above) |
+| `GET /api/leagues?sport=<id>&country=<id>&all=1` | The leagues with upcoming matches and their counts; `all=1` every league the site knows, with `SPORTS=all` ("Leagues" above) |
 | `GET /api/odds?ids=<id>,<id>` / `GET /api/odds/<id>` | The main odds of up to 50 matches / every market of one ("Odds" above) |
 | `GET /api/top?since=<next>&sport=<id>&odds=0` | The upcoming matches of the best leagues, up to `TOP_MATCHES` (1600), with their main odds, from memory; `since=` for only what changed ("The best leagues" above) |
 | `GET /api/top/leagues?all=1` | How the top feed ranked the leagues: tier, score and its parts, matches in the feed |

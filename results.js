@@ -16,7 +16,9 @@
 // match lists every RESULTS_REFRESH_MINUTES so that every match's names are known before it ends (its own fetches
 // are answered from its cache, which the page never sees), and serves it at GET /api/results - with country, league
 // and team names as the site shows them (matches.js namedEvent), added when read. Results are kept
-// RESULTS_KEEP_HOURS in RESULTS_FILE, so a restart loses none already seen.
+// RESULTS_KEEP_HOURS in RESULTS_FILE, so a restart loses none already seen. Only the sports mr-r reads (SPORTS: football
+// by default) have results: a match of another sport, once a list shows it, never gets one, and a result whose match no
+// list has shown yet waits, unseen, until one does.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -57,15 +59,18 @@ export function periodScores(detail) {
 export class ResultsBook {
     /**
      * keepMs: how long a result (and an event that never finished) is kept, from its kickoff or, without one, from when
-     * it was seen. maxEvents bounds the events known from match lists (the oldest kickoffs go first).
+     * it was seen. maxEvents bounds the events known from match lists (the oldest kickoffs go first). sports: the sport
+     * ids that have results (SPORTS); null: every sport.
      */
-    constructor({ keepMs, file = null, maxEvents = 50_000, now = Date.now, logger = { info() {}, warn() {} } }) {
+    constructor({ keepMs, file = null, maxEvents = 50_000, sports = null, now = Date.now, logger = { info() {}, warn() {} } }) {
         this.keepMs = keepMs;
         this.file = file;
         this.maxEvents = maxEvents;
+        this.wanted = sports ? new Set(sports) : null;
         this.now = now;
         this.logger = logger;
         this.events = new Map();   // event id -> listEvent (+ seenAt)
+        this.unwanted = new Set(); // ids of events of the other sports, which get no result (bounded like events)
         this.sports = new Map();   // sport id -> name
         this.results = new Map();  // event id -> result
         this.seq = 0;              // number of the newest change to a result
@@ -99,6 +104,12 @@ export class ResultsBook {
         for (const raw of list) {
             const info = listEvent(raw);
             if (!info) continue;
+            if (!this.wants(info.sportId)) {
+                this.unwanted.delete(info.id);
+                this.unwanted.add(info.id);
+                if (this.results.delete(info.id)) this.dirty = true; // came before its match was known: never shown
+                continue;
+            }
             const known = this.events.get(info.id);
             this.events.delete(info.id); // re-inserted: the map stays in the order events were last seen
             this.events.set(info.id, { ...known, ...Object.fromEntries(Object.entries(info).filter(([, v]) => v !== null)), seenAt: at });
@@ -106,6 +117,17 @@ export class ResultsBook {
             if (result && result.home === null && info.home) this.change(result, this.describe(info.id));
         }
         while (this.events.size > this.maxEvents) this.events.delete(this.events.keys().next().value);
+        while (this.unwanted.size > this.maxEvents) this.unwanted.delete(this.unwanted.values().next().value);
+    }
+
+    /** Whether a match of this sport may have a result: one of the sports read, or a sport not known (yet). */
+    wants(sportId) {
+        return this.wanted === null || sportId === null || sportId === undefined || this.wanted.has(sportId);
+    }
+
+    /** Whether a result is shown: of a sport read (with SPORTS, its sport must be known). */
+    shows(r) {
+        return this.wanted === null || this.wanted.has(r.sportId);
     }
 
     /**
@@ -136,7 +158,7 @@ export class ResultsBook {
     update(u) {
         const id = int(u?.AA);
         const status = int(u?.AI);
-        if (id === null || status !== EVENT_FINISHED) return false;
+        if (id === null || status !== EVENT_FINISHED || this.unwanted.has(id)) return false;
         const score = text(u.AB);
         if (!score) return false;
         const detail = text(u.AD) ?? score;
@@ -185,7 +207,7 @@ export class ResultsBook {
 
     /**
      * Results changed after `since` (a `next` of an earlier answer; 0 for all kept), oldest change first, at most
-     * `limit`, optionally of one sport. A result changes when it first comes, when it gets names it was missing and
+     * `limit`, optionally of one sport (and only of the sports read). A result changes when it first comes, when it gets names it was missing and
      * when the site corrects its score: the same `id` then comes again, newer. `next` is what to pass as `since` to
      * continue; `reset` says `since` is beyond anything this book numbered (its file was lost): all kept results follow.
      * `names` ({ sports, countries, leagues, teams }: Maps, each optional, as proxy.js siteNames gives them) adds the
@@ -196,7 +218,7 @@ export class ResultsBook {
         const reset = since > this.seq;
         const from = reset ? 0 : since;
         const changed = [...this.results.values()]
-            .filter((r) => r.seq > from && (sportId === null || r.sportId === sportId))
+            .filter((r) => r.seq > from && (sportId === null || r.sportId === sportId) && this.shows(r))
             .sort((a, b) => a.seq - b.seq);
         const results = changed.slice(0, limit).map((r) => this.named(r, names));
         const more = changed.length > results.length;
@@ -231,10 +253,12 @@ export class ResultsBook {
     }
 
     snapshot({ enabled }) {
-        const results = [...this.results.values()];
+        const results = [...this.results.values()].filter((r) => this.shows(r));
         return {
             enabled,
             results: results.length,
+            // Kept but not shown (with SPORTS): no list has shown their match yet, so their sport is not known
+            ofUnknownSport: this.results.size - results.length,
             withoutNames: results.filter((r) => r.home === null).length,
             corrected: results.filter((r) => r.corrections > 0).length,
             lastSeq: this.seq,
@@ -266,7 +290,7 @@ export class ResultsBook {
             this.logger.warn(`[results] ignoring ${this.file}: unexpected format`);
             return null;
         }
-        for (const r of data.results) if (int(r?.id) !== null && int(r.seq) !== null) this.results.set(r.id, r);
+        for (const r of data.results) if (int(r?.id) !== null && int(r.seq) !== null && this.wants(int(r.sportId))) this.results.set(r.id, r);
         this.seq = Math.max(int(data.seq) ?? 0, ...[...this.results.values()].map((r) => r.seq));
         this.prune();
         this.dirty = false;

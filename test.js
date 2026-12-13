@@ -632,8 +632,9 @@ async function mockUpcomingMatches({ upstream, launch, direct, ports }) {
     const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
     const proxy = launch('matches', ports.instances[7], {
         // The results refresher off: these checks see the lists asked for by /api/matches first, and results.js reading them
-        // from the page's own answers (mockResultsRefresher checks the refresher).
-        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0',
+        // from the page's own answers (mockResultsRefresher checks the refresher). Every sport (football only:
+        // mockFootballOnly).
+        ...direct, TARGET_API_BASE: apiBase, SPORTS: 'all', MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0',
         REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
@@ -699,7 +700,7 @@ async function mockLeagues({ upstream, launch, direct, ports }) {
     console.log("\n===== mock: leagues and every upcoming match with country, league and team names (GET /api/leagues, /api/matches) =====");
     const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
     const proxy = launch('leagues', ports.instances[9], {
-        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'off', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+        ...direct, TARGET_API_BASE: apiBase, SPORTS: 'all', MATCHES_ENABLED: 'on', RESULTS_ENABLED: 'off', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (MATCHES_ENABLED=on, TARGET_API_BASE at the mock meribets API)')) return proxy.kill();
@@ -777,7 +778,7 @@ async function mockResultsRefresher({ upstream, launch, direct, ports }) {
     const formsBefore = upstream.state.forms.length;
     // Matches and odds off: nothing but the refresher asks for the lists. Every 3 s (±20%) instead of every 5 minutes.
     const proxy = launch('results-refresher', ports.instances[10], {
-        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'off', ODDS_ENABLED: 'off', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0.05',
+        ...direct, TARGET_API_BASE: apiBase, SPORTS: 'all', MATCHES_ENABLED: 'off', ODDS_ENABLED: 'off', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0.05',
         REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
@@ -840,7 +841,7 @@ async function mockOdds({ upstream, launch, direct, ports }) {
     console.log("\n===== mock: odds from meribets' encrypted price calls (GET /api/odds, /api/odds/<id>, /api/matches?odds=1) =====");
     const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
     const proxy = launch('odds', ports.instances[8], {
-        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', ODDS_ENABLED: 'on', RESULTS_ENABLED: 'off',
+        ...direct, TARGET_API_BASE: apiBase, SPORTS: 'all', MATCHES_ENABLED: 'on', ODDS_ENABLED: 'on', RESULTS_ENABLED: 'off',
         REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
@@ -921,7 +922,7 @@ async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
     // one; League 565 left out; 19 matches: 10 + 6 + 3 of League 564. Odds at 60 calls a minute; the lists kept 10 minutes
     // (CACHE_TTL_SCALE=10), so the mock's kickoffs (relative to each call) stay put while this runs.
     const env = {
-        ...direct, TARGET_API_BASE: apiBase, STATE_DIR: path.join(tmp, 'top'), TOP_ENABLED: 'on', ODDS_ENABLED: 'on', MATCHES_ENABLED: 'off',
+        ...direct, TARGET_API_BASE: apiBase, STATE_DIR: path.join(tmp, 'top'), SPORTS: 'all', TOP_ENABLED: 'on', ODDS_ENABLED: 'on', MATCHES_ENABLED: 'off',
         RESULTS_ENABLED: 'off', TOP_MATCHES: '19', TOP_LEAGUES: '1421', TOP_EXCLUDE_LEAGUES: '565', TOP_EXCLUDE_SPORTS: 'esports,154830', TOP_REFRESH_MINUTES: '0.05',
         TOP_ODDS_CALLS_PER_MIN: '60', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', CACHE_TTL_SCALE: '10',
     };
@@ -1052,6 +1053,95 @@ async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
         `?since=<the first run's next> -> reset ${before.reset}: the whole feed (${before.matches?.length} matches) - a place from before a restart can't be trusted`);
     second.kill();
     upstream.setMeribetsExtra();
+}
+
+async function mockFootballOnly({ upstream, launch, direct, ports }) {
+    console.log("\n===== mock: football only, as by default (SPORTS=6046): the other sports' list never asked for, no answer with another sport =====");
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    const restKey = `${MERIBETS_API_PATH}/pc/AD009/0`;
+    const volleyballLive = 32_000_777; // a live volleyball match: only in the live list, which holds every sport
+    const liveOddsKey = `${MERIBETS_API_PATH}/lc/AD029/${volleyballLive}`;
+    // Counted from before the start: the mock's counters are shared by every scenario of a run.
+    const [restBefore, liveOddsBefore, formsBefore] = [upstream.hits(restKey), upstream.hits(liveOddsKey), upstream.state.forms.length];
+    upstream.setMeribetsExtra({
+        matches: [{ live: true, inHours: -0.5, AA: volleyballLive, AB: 154830, AC: 1421, AD: 9722, AT: 'League 1421', AQ: 'Live V1', AR: 'Live V2' }],
+    });
+    // Everything on, SPORTS not set; the results refresher and the top feed every 3 s.
+    const proxy = launch('football-only', ports.instances[9], {
+        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'on', ODDS_ENABLED: 'on', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0.05',
+        TOP_ENABLED: 'on', TOP_REFRESH_MINUTES: '0.05', TOP_ODDS_CALLS_PER_MIN: '60', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+    });
+    const c = client(proxy.url);
+    const done = () => {
+        upstream.setMeribetsExtra();
+        proxy.kill();
+    };
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (SPORTS not set)')) return done();
+    let health;
+    for (const giveUpAt = Date.now() + 30_000; Date.now() < giveUpAt; await sleep(250)) {
+        health = await c.json('/health').catch(() => null);
+        if (health?.results?.refresher?.runs >= 1 && health.top?.refresher?.lastOkAt) break;
+    }
+    const footballIds = Array.from({ length: MERIBETS_FOOTBALL_MATCHES }, (_, i) => 31_000_000 + i);
+    const volleyballIds = Array.from({ length: MERIBETS_OTHER_MATCHES }, (_, i) => 31_000_000 + MERIBETS_FOOTBALL_MATCHES + i);
+
+    section("the site's football list only, and only football in the answers");
+    check(JSON.stringify(health?.sports) === JSON.stringify({ read: [MERIBETS_FOOTBALL], lists: [`/pc/AD009/${MERIBETS_FOOTBALL}`] })
+        && /\[sports\] football only \(SPORTS=6046\): the site's list \/pc\/AD009\/6046 - the other sports' list is never asked for/.test(proxy.log()),
+    `/health sports ${JSON.stringify(health?.sports)}, and the startup log says so`);
+    const matches = await c.json('/api/matches');
+    check(matches.total === MERIBETS_FOOTBALL_MATCHES && JSON.stringify(matches.sports?.map((s) => s.id)) === JSON.stringify([MERIBETS_FOOTBALL]),
+        `/api/matches -> ${matches.total} matches (expected ${MERIBETS_FOOTBALL_MATCHES}), sports ${JSON.stringify(matches.sports?.map((s) => s.id))}`);
+    const leagueIds = async (q) => (await c.json(`/api/leagues${q}`)).leagues?.map((l) => l.id);
+    const [leagues, allLeagues] = await Promise.all([leagueIds(''), leagueIds('?all=1')]);
+    check(JSON.stringify(leagues) === '[564,565,566]' && JSON.stringify(allLeagues) === '[564,565,566]',
+        `/api/leagues -> ${JSON.stringify(leagues)}; ?all=1 adds none of the catalogue's, whose sport the site does not say (${JSON.stringify(allLeagues)})`);
+    const top = await c.json('/api/top?odds=0');
+    const topLeagues = await c.json('/api/top/leagues?all=1');
+    check(top.total === MERIBETS_FOOTBALL_MATCHES && top.matches?.every((m) => m.sportId === MERIBETS_FOOTBALL)
+        && JSON.stringify(topLeagues.leagues?.map((l) => l.id).sort()) === '[564,565,566]',
+    `/api/top -> ${top.total} football matches; /api/top/leagues?all=1 -> ${JSON.stringify(topLeagues.leagues?.map((l) => l.id))}`);
+    for (const q of ['/api/matches?sport=154830', '/api/leagues?sport=154830', '/api/top?sport=154830', '/api/results?sport=154830']) {
+        const r = await c.get(q);
+        check(r.status === 400 && /reads only football \(SPORTS\): sport 154830 is in no answer/.test(r.body?.error), `${q} -> ${r.status}: ${r.body?.error}`);
+    }
+
+    section('odds: only for football matches - the site is never asked for another one');
+    const odds = await c.json(`/api/odds?ids=${footballIds[0]},${volleyballIds[0]}`);
+    check(JSON.stringify(odds.matches?.map((m) => m.id)) === JSON.stringify([footballIds[0]]) && JSON.stringify(odds.missing) === JSON.stringify([volleyballIds[0]]),
+        `/api/odds?ids=<football>,<volleyball> -> priced ${JSON.stringify(odds.matches?.map((m) => m.id))}, missing ${JSON.stringify(odds.missing)}`);
+    for (const q of [`/api/odds/${volleyballIds[0]}`, `/api/odds/${volleyballLive}`, `/api/odds/${volleyballLive}?live=1`]) {
+        const r = await c.get(q);
+        check(r.status === 404 && /of football \(SPORTS\)/.test(r.body?.error), `${q} -> ${r.status}: ${r.body?.error}`);
+    }
+    const liveFootball = await c.get(`/api/odds/${MERIBETS_LIVE_MATCH}`);
+    check(liveFootball.status === 200 && liveFootball.body?.live === true, `/api/odds/<a live football match> -> ${liveFootball.status}, live ${liveFootball.body?.live}`);
+    for (const giveUpAt = Date.now() + 20_000; Date.now() < giveUpAt && !(health?.top?.odds?.priced >= MERIBETS_FOOTBALL_MATCHES); await sleep(250)) {
+        health = await c.json('/health');
+    }
+    const asked = new Set(upstream.state.forms.slice(formsBefore).filter((f) => f.path === '/pc/AD028' || f.path === '/pc/AD029')
+        .flatMap((f) => f.form.split('&').map((part) => Number(part.split('=')[1]))));
+    check(health?.top?.odds?.priced === MERIBETS_FOOTBALL_MATCHES && footballIds.every((id) => asked.has(id)) && !volleyballIds.some((id) => asked.has(id))
+        && upstream.hits(liveOddsKey) === liveOddsBefore,
+    `the price calls (the top feed's, ${health?.top?.odds?.priced} priced, and these) asked for the ${asked.size} football matches and no volleyball one; `
+        + 'no live odds for the live volleyball match');
+
+    section('results: of football matches only');
+    const finished = (id) => ({ AA: id, AB: '1:0', AD: '1:0', AE: '90', AF: 'FT', AH: false, AI: 3 });
+    upstream.sendSocketText(`${JSON.stringify({
+        type: 1, target: 'ReceiveEventUpdates', arguments: [[finished(footballIds[1]), finished(volleyballLive), finished(39_999_999)], false],
+    })}\x1e`);
+    let results;
+    for (const giveUpAt = Date.now() + 10_000; Date.now() < giveUpAt; await sleep(250)) {
+        health = await c.json('/health');
+        if (health.results?.results + health.results?.ofUnknownSport >= 2) break;
+    }
+    results = await c.json('/api/results');
+    check(JSON.stringify(results.results?.map((r) => r.id)) === JSON.stringify([footballIds[1]]) && health.results?.ofUnknownSport === 1,
+        `/api/results -> ${JSON.stringify(results.results?.map((r) => r.id))}: the volleyball match none, the one no list showed kept unseen `
+        + `(ofUnknownSport ${health.results?.ofUnknownSport})`);
+    check(upstream.hits(restKey) === restBefore, `the other sports' list was never asked for (${upstream.hits(restKey) - restBefore} times)`);
+    done();
 }
 
 async function mockBackoff({ upstream, launch, direct, ports }) {
@@ -1350,7 +1440,7 @@ async function runMock() {
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
         : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockOdds, mockLeagues, mockResultsRefresher,
-            mockTopFeed, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
+            mockTopFeed, mockFootballOnly, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {
