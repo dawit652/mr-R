@@ -99,7 +99,18 @@ export function loadConfig(env = process.env) {
     }
     const STATE_DIR = file('STATE_DIR', '.proxy-state');
     const TOP_LEAGUES = ids('TOP_LEAGUES', 'league ids');
-    const TOP_EXCLUDE_LEAGUES = ids('TOP_EXCLUDE_LEAGUES', 'league ids');
+    // League ids, and the words "simulated" (leagues played by a computer or on a console) and "special" (the site's copies
+    // of real leagues for corners, bookings and the like: same teams, same time, another score) - top.js demotedFor; both
+    // by default: no real matches. off or none: no league left out.
+    const excludeLeagues = raw('TOP_EXCLUDE_LEAGUES') ?? 'simulated,special';
+    const leagueTokens = /^(off|none)$/i.test(excludeLeagues) ? null : excludeLeagues.split(',').map((s) => s.trim()).filter(Boolean);
+    if (leagueTokens && (!leagueTokens.length || leagueTokens.some((s) => !/^(\d{1,15}|simulated|special)$/i.test(s) || Number(s) === 0))) {
+        throw new ConfigError(`TOP_EXCLUDE_LEAGUES=${excludeLeagues} is invalid: expected simulated, special and/or league ids, separated by commas, `
+            + 'e.g. simulated,special,566 (off: leave no league out; GET /api/top/leagues lists the ids)');
+    }
+    const TOP_EXCLUDE_LEAGUES = [...new Set((leagueTokens ?? []).filter((s) => /^\d+$/.test(s)).map(Number))];
+    const TOP_EXCLUDE_SIMULATED = Boolean(leagueTokens?.some((s) => /^simulated$/i.test(s)));
+    const TOP_EXCLUDE_SPECIAL = Boolean(leagueTokens?.some((s) => /^special$/i.test(s)));
     const both = TOP_LEAGUES.filter((id) => TOP_EXCLUDE_LEAGUES.includes(id));
     if (both.length) throw new ConfigError(`league ${both.join(', ')} is in both TOP_LEAGUES and TOP_EXCLUDE_LEAGUES - keep it in one of them`);
     // The sports mr-r reads from the site (matches.js matchListPaths): football (6046) by default, so the site's football
@@ -295,9 +306,13 @@ export function loadConfig(env = process.env) {
         // only for it
         TOP_ENABLED: flag('TOP_ENABLED', MERIBETS),
         TOP_MATCHES: number('TOP_MATCHES', 1600, { min: 1, max: 5000, integer: true }),
-        TOP_DAYS_MS: number('TOP_DAYS', 14, { min: 0, above: true, max: 60 }) * 86_400_000, // matches kicking off within this
+        // Matches kicking off within this. 30 days: meribets listed about 560 football matches within 14 days on 12 Dec 2026,
+        // and more further out (the Champions League's next round); Nahubet lists board matches up to 30 days ahead
+        TOP_DAYS_MS: number('TOP_DAYS', 30, { min: 0, above: true, max: 60 }) * 86_400_000,
         TOP_LEAGUES,         // league ids that come first, in this order (whatever their sport)
         TOP_EXCLUDE_LEAGUES, // league ids never in the feed
+        TOP_EXCLUDE_SIMULATED, // no simulated leagues: TOP_EXCLUDE_LEAGUES has "simulated" (the default)
+        TOP_EXCLUDE_SPECIAL, // no copies of real leagues for special markets: TOP_EXCLUDE_LEAGUES has "special" (the default)
         TOP_SPORTS,          // only these sports (none: every sport read); an e-sport listed here is taken all the same
         TOP_EXCLUDE_SPORTS,  // sport ids never in the feed
         TOP_EXCLUDE_ESPORTS, // no e-sports in the feed: TOP_EXCLUDE_SPORTS has "esports" (the default)

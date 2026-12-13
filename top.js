@@ -14,8 +14,9 @@
 // TOP_LEAGUES come first of all (the owner's choice), in their order; TOP_EXCLUDE_LEAGUES never; TOP_SPORTS, when set,
 // keeps the feed to those sports, and TOP_EXCLUDE_SPORTS leaves sports out - by default every e-sport (isEsports). A
 // league in TOP_LEAGUES is taken all the same. Simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga
-// 2x3") and the site's copies of real leagues for special markets ("Premier League - Cards and Corners") come after
-// every other one.
+// 2x3", "LaLiga SRL") and the site's copies of real leagues for special markets ("Premier League - Cards and Corners":
+// the same teams at the same time, their score counting corners or cards) are no real matches: TOP_EXCLUDE_LEAGUES
+// leaves both out by default (simulated, special). Let in, they come after every other league.
 //
 // The others are ranked by a score of 0-100, shown at GET /api/top/leagues:
 //     45 x depth   the median odd count of its matches, on a log scale: 400 or more is 1
@@ -137,26 +138,31 @@ function earliestKickoff(entries) {
  *            them), sportSequences, countrySequences (Maps id -> sequence), popular: [league ids] }
  *   options: { pinned: [league ids] (TOP_LEAGUES), exclude: [league ids] (TOP_EXCLUDE_LEAGUES), sports: [sport ids]
  *            (TOP_SPORTS; none: every sport), excludeSports: [sport ids] and excludeEsports (TOP_EXCLUDE_SPORTS; an e-sport
- *            listed in `sports` is taken all the same, an e-sport's league under another sport not), kept: Set of the league
- *            ids in the feed now }
+ *            listed in `sports` is taken all the same, an e-sport's league under another sport not), excludeSimulated and
+ *            excludeSpecial (TOP_EXCLUDE_LEAGUES=simulated,special: the leagues demotedFor calls so), kept: Set of the
+ *            league ids in the feed now }
  * A pinned league is ranked whatever its sport; excluded ones are in `excluded`, with the setting that left them out.
  */
 export function rankLeagues(events, { names = {}, sportSequences = new Map(), countrySequences = new Map(), popular = [] } = {},
-    { pinned = [], exclude = [], sports = [], excludeSports = [], excludeEsports = false, kept = new Set() } = {}) {
+    { pinned = [], exclude = [], sports = [], excludeSports = [], excludeEsports = false, excludeSimulated = false, excludeSpecial = false,
+        kept = new Set() } = {}) {
     const pinnedAt = new Map(pinned.map((id, i) => [id, i]));
     const popularAt = new Map(popular.map((id, i) => [id, i]));
     const excludedIds = new Set(exclude);
     const wantedSports = new Set(sports);
     const unwantedSports = new Set(excludeSports);
     /** The setting that leaves a league out, or null. */
-    const excludedBy = (league, listName) => {
+    const excludedBy = (league, listName, demoted) => {
         if (league.tier === 'pinned') return null;
         if (excludedIds.has(league.id)) return 'TOP_EXCLUDE_LEAGUES';
         if (unwantedSports.has(league.sportId)) return 'TOP_EXCLUDE_SPORTS';
         if (excludeEsports && (esportSport(league.sport) ? !wantedSports.has(league.sportId) : esportLeague(league.name, listName))) {
             return 'TOP_EXCLUDE_SPORTS=esports';
         }
-        return wantedSports.size && !wantedSports.has(league.sportId) ? 'TOP_SPORTS' : null;
+        if (wantedSports.size && !wantedSports.has(league.sportId)) return 'TOP_SPORTS';
+        if (demoted === 'simulated' && excludeSimulated) return 'TOP_EXCLUDE_LEAGUES=simulated';
+        if (demoted === 'special markets' && excludeSpecial) return 'TOP_EXCLUDE_LEAGUES=special';
+        return null;
     };
     const byId = new Map();
     for (const e of events) {
@@ -194,7 +200,7 @@ export function rankLeagues(events, { names = {}, sportSequences = new Map(), co
         const tier = pinnedAt.has(league.id) ? 'pinned' : popularAt.has(league.id) ? 'popular' : demoted ? 'demoted' : 'ranked';
         const reason = { pinned: 'TOP_LEAGUES', popular: "the site's popular leagues", demoted, ranked: null }[tier];
         const out = { ...league, tier, reason, score, parts: { ...parts, kept: keptBonus }, sequences, depth, bets, nextKickoffMs: league.matches[0]?.kickoffMs ?? null };
-        const why = excludedBy(out, listName);
+        const why = excludedBy(out, listName, demoted);
         if (why) excluded.push({ ...out, excludedBy: why });
         else ranked.push(out);
     }

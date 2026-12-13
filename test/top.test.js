@@ -167,6 +167,27 @@ test('TOP_EXCLUDE_SPORTS: sports by id, e-sports by name; a pinned league, or an
     assert.equal(all.ranked.find((l) => l.id === 40).tier, 'demoted', 'the e-soccer league still last, as before');
 });
 
+test('TOP_EXCLUDE_LEAGUES=simulated,special: no simulated leagues and no copies for special markets - unless pinned', () => {
+    const events = [
+        event(1, 10, 5, { league: 'Premier League' }),
+        event(2, 20, 5, { league: 'Premier League - Cards and Corners' }), // the same match, its score counting corners
+        event(3, 30, 5, { league: 'LaLiga SRL' }), // simulated
+        event(4, 40, 5, { league: 'Volta Bundesliga 2x3' }), // simulated
+        event(5, 50, 5, { league: 'Premier League Bookings' }), // special markets
+    ];
+    const rank = (options) => {
+        const { ranked, excluded } = rankLeagues(events, {}, options);
+        return [ranked.map((l) => l.id), excluded.map((l) => [l.id, l.excludedBy]).sort((a, b) => a[0] - b[0])];
+    };
+    const [SIM, SPECIAL] = ['TOP_EXCLUDE_LEAGUES=simulated', 'TOP_EXCLUDE_LEAGUES=special'];
+    assert.deepEqual(rank({ excludeSimulated: true, excludeSpecial: true }), [[10], [[20, SPECIAL], [30, SIM], [40, SIM], [50, SPECIAL]]]);
+    assert.deepEqual(rank({ excludeSimulated: true }), [[10, 20, 50], [[30, SIM], [40, SIM]]], 'copies for special markets let in: last');
+    assert.deepEqual(rank({ excludeSimulated: true, excludeSpecial: true, pinned: [30] }), [[30, 10], [[20, SPECIAL], [40, SIM], [50, SPECIAL]]],
+        'a pinned league is taken whatever it is');
+    assert.deepEqual(rank({})[1], [], 'off: every league ranked, the demoted ones last');
+    assert.deepEqual(rank({ excludeSpecial: true, exclude: [20] })[1], [[20, 'TOP_EXCLUDE_LEAGUES'], [50, SPECIAL]], 'its id named: the id says why');
+});
+
 test('the feed: a selection comes in with change numbers, in rank order; one that changes nothing changes no version', () => {
     const c = clock();
     const events = [event(1, 10, 5, { markets: 300 }), event(2, 10, 6, { markets: 300 }), event(3, 20, 3, { markets: 100 })];

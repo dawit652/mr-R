@@ -324,6 +324,11 @@ in the background - of the sports mr-r reads, so football's by default (`SPORTS`
 makes no call to the site. Which leagues are best is read from the site itself. The proxy ranks them again
 every `TOP_REFRESH_MINUTES` (2), from the same cached lists and names as `/api/matches`.
 
+How many there are is the site's to say: its football list (`/pc/AD009/6046`, the only list of upcoming
+matches its pages use) held about 560 matches within 14 days on 12 Dec 2026, and some more further out. The
+feed takes every one of them that kicks off within `TOP_DAYS` (30) and is no simulated or special-markets
+league (below); 1600 is room to spare, priced in time (see Odds).
+
 ```bash
 curl -s --compressed "127.0.0.1:8080/api/top"                        # the whole feed, best league first, with main odds
 curl -s --compressed "127.0.0.1:8080/api/top?since=1797112019273"    # only what changed since the answer whose "next" that was
@@ -361,11 +366,16 @@ of 12 Dec 2026:
      refresh.
 4. Last come simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga 2x3", "LaLiga SRL", the
    site's virtual sports) and the site's copies of real leagues for special markets ("Premier League - Cards
-   and Corners").
+   and Corners") - when `TOP_EXCLUDE_LEAGUES` lets them in: by default it leaves them out (below).
 
 What is never taken:
 
-- **`TOP_EXCLUDE_LEAGUES`:** these leagues.
+- **`TOP_EXCLUDE_LEAGUES`:** these leagues. By default it is `simulated,special`: the simulated leagues and the
+  site's copies of real leagues for special markets (4. above) are no real matches - a copy has the same teams
+  at the same time as the real match, and its score counts corners or cards. A reader that matches by team
+  names and kickoff (Nahubet does) would take it for the real match: two copies of one match, or corner
+  prices and a corner count for it. Add league ids after the words: `simulated,special,566`. A list without
+  a word lets those leagues in (last, as in 4.), and `off` leaves no league out.
 - **`TOP_EXCLUDE_SPORTS`:** these sports. By default it is `esports`: every e-sport the site lists,
   recognised by its name. On 12 Dec 2026 there were at least 30, among them CS:GO, Dota 2, League of Legends,
   Valorant, FIFA, E-Football and E-Basketball. It also covers e-sport leagues the site files under a real
@@ -377,7 +387,7 @@ What is never taken:
 
 A league in `TOP_LEAGUES` is always taken, whatever these say. Leagues are taken whole, best first, while
 their matches fit in `TOP_MATCHES`. The earliest matches of the first league that does not fit fill the rest
-(`complete: false` in `/api/top/leagues`). Only matches kicking off within `TOP_DAYS` (14) count, and a match
+(`complete: false` in `/api/top/leagues`). Only matches kicking off within `TOP_DAYS` (30) count, and a match
 leaves the feed when it kicks off.
 
 **Odds:** each match's main markets, main line only (the ones `/api/odds` gives, above). The proxy asks for

@@ -1909,6 +1909,7 @@ app.get('/health', (req, res) => {
                 maxMatches: config.TOP_MATCHES, days: config.TOP_DAYS_MS / 86_400_000, everyMin: config.TOP_REFRESH_MS / 60_000,
                 pinned: config.TOP_LEAGUES, excluded: config.TOP_EXCLUDE_LEAGUES, sports: config.TOP_SPORTS,
                 excludedSports: config.TOP_EXCLUDE_SPORTS, excludeEsports: config.TOP_EXCLUDE_ESPORTS,
+                excludeSimulated: config.TOP_EXCLUDE_SIMULATED, excludeSpecial: config.TOP_EXCLUDE_SPECIAL,
             },
             refresher: {
                 runs: topRun.runs, running: topRun.running, lastRunAt: iso(topRun.lastRunAt), lastOkAt: iso(topRun.lastOkAt), nextAt: iso(topRun.nextAt),
@@ -2828,7 +2829,8 @@ async function refreshTop() {
         names: known, sportSequences: topSignals.sportSequences, countrySequences: known.countrySequences, popular: topSignals.popular,
     }, {
         pinned: config.TOP_LEAGUES, exclude: config.TOP_EXCLUDE_LEAGUES, sports: config.TOP_SPORTS,
-        excludeSports: config.TOP_EXCLUDE_SPORTS, excludeEsports: config.TOP_EXCLUDE_ESPORTS, kept: top.leagueIds(),
+        excludeSports: config.TOP_EXCLUDE_SPORTS, excludeEsports: config.TOP_EXCLUDE_ESPORTS,
+        excludeSimulated: config.TOP_EXCLUDE_SIMULATED, excludeSpecial: config.TOP_EXCLUDE_SPECIAL, kept: top.leagueIds(),
     });
     const selection = selectTop(ranked, config.TOP_MATCHES);
     top.update({ ...selection, ranked, excluded, names: known, listAt: list.storedAt });
@@ -3190,11 +3192,16 @@ server = app.listen(PORT, HOST, async (err) => {
             : '[results] RESULTS_REFRESH_MINUTES=0: results get the names of the lists the session pages and /api/matches load, only');
     }
     if (config.TOP_ENABLED) {
-        const topLeftOut = [config.TOP_EXCLUDE_ESPORTS ? 'e-sports' : null, config.TOP_EXCLUDE_SPORTS.length ? `sports ${config.TOP_EXCLUDE_SPORTS.join(', ')}` : null]
-            .filter(Boolean).join(' and ');
+        const listed = (items) => (items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : items.join(''));
+        const topLeftOut = listed([config.TOP_EXCLUDE_ESPORTS ? 'e-sports' : null, config.TOP_EXCLUDE_SPORTS.length ? `sports ${config.TOP_EXCLUDE_SPORTS.join(', ')}` : null]
+            .filter(Boolean));
+        const leaguesLeftOut = listed([config.TOP_EXCLUDE_SIMULATED ? 'simulated leagues' : null,
+            config.TOP_EXCLUDE_SPECIAL ? "the site's copies of leagues for special markets" : null,
+            config.TOP_EXCLUDE_LEAGUES.length ? `leagues ${config.TOP_EXCLUDE_LEAGUES.join(', ')}` : null].filter(Boolean));
+        const leftOut = [topLeftOut && `${topLeftOut} (TOP_EXCLUDE_SPORTS)`, leaguesLeftOut && `${leaguesLeftOut} (TOP_EXCLUDE_LEAGUES)`].filter(Boolean).join(', ');
         log(`[top] up to ${config.TOP_MATCHES} matches of the best leagues, kicking off within ${config.TOP_DAYS_MS / 86_400_000} days, chosen again every `
             + `${config.TOP_REFRESH_MS / 60_000} min (TOP_REFRESH_MINUTES)${config.TOP_LEAGUES.length ? `, leagues ${config.TOP_LEAGUES.join(', ')} first` : ''}`
-            + `${topLeftOut ? `, leaving out ${topLeftOut} (TOP_EXCLUDE_SPORTS)` : ''}; `
+            + `${leftOut ? `, leaving out ${leftOut}` : ''}; `
             + `kept in ${relative(config.TOP_FILE)}${topOnDisk ? ` (${topOnDisk.matches} matches read back, saved ${topOnDisk.savedAt})` : ''}`);
         log(TOP_ODDS
             ? `[top] their main odds: at most ${config.TOP_ODDS_CALLS_PER_MIN} price calls a minute (TOP_ODDS_CALLS_PER_MIN), ten matches a call, `

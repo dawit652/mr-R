@@ -31,8 +31,9 @@ test('defaults match the documented values', () => {
     assert.equal(c.ODDS_ENABLED, true);
     assert.equal(c.TOP_ENABLED, true);
     assert.equal(c.TOP_MATCHES, 1600);
-    assert.equal(c.TOP_DAYS_MS, 14 * 86_400_000);
+    assert.equal(c.TOP_DAYS_MS, 30 * 86_400_000, 'what the site lists for the next 30 days: Nahubet lists board matches that far ahead');
     assert.deepEqual([c.TOP_LEAGUES, c.TOP_EXCLUDE_LEAGUES, c.TOP_SPORTS, c.TOP_EXCLUDE_SPORTS, c.TOP_EXCLUDE_ESPORTS], [[], [], [], [], true]);
+    assert.deepEqual([c.TOP_EXCLUDE_SIMULATED, c.TOP_EXCLUDE_SPECIAL], [true, true], 'no simulated leagues, no copies for special markets: no real matches');
     assert.equal(c.TOP_REFRESH_MS, 2 * 60_000);
     assert.equal(c.TOP_ODDS_CALLS_PER_MIN, 10);
     assert.equal(c.TOP_ODDS_AGE_SCALE, 1);
@@ -118,14 +119,25 @@ test('the top feed: on for meribets only; league and sport ids in order, each on
     assert.deepEqual([set.TOP_ENABLED, set.TOP_MATCHES, set.TOP_DAYS_MS, set.TOP_REFRESH_MS, set.TOP_ODDS_CALLS_PER_MIN, set.TOP_ODDS_AGE_SCALE],
         [false, 200, 3 * 86_400_000, 30_000, 0, 0.5]);
     assert.deepEqual([set.TOP_LEAGUES, set.TOP_EXCLUDE_LEAGUES, set.TOP_SPORTS], [[566, 545], [13301], [6046, 48242]]);
+    assert.deepEqual([set.TOP_EXCLUDE_SIMULATED, set.TOP_EXCLUDE_SPECIAL], [false, false], 'a list without the words lets them in');
     assert.equal(set.TOP_FILE, path.join(ROOT, 'x', 't.json'));
     assert.deepEqual(loadConfig({ TOP_SPORTS: 'off', TOP_LEAGUES: 'none' }).TOP_SPORTS, []);
-    for (const env of [{ TOP_MATCHES: '0' }, { TOP_MATCHES: '5001' }, { TOP_MATCHES: '1.5' }, { TOP_DAYS: '0' }, { TOP_LEAGUES: '1,x' }, { TOP_LEAGUES: ',' },
-        { TOP_SPORTS: '0' }, { TOP_REFRESH_MINUTES: '0' }, { TOP_ODDS_CALLS_PER_MIN: '61' }, { TOP_ODDS_AGE_SCALE: '0' }]) {
+    for (const env of [{ TOP_MATCHES: '0' }, { TOP_MATCHES: '5001' }, { TOP_MATCHES: '1.5' }, { TOP_DAYS: '0' }, { TOP_DAYS: '61' }, { TOP_LEAGUES: '1,x' },
+        { TOP_LEAGUES: ',' }, { TOP_EXCLUDE_LEAGUES: 'simulated,x' }, { TOP_EXCLUDE_LEAGUES: 'virtual' }, { TOP_EXCLUDE_LEAGUES: ',' }, { TOP_SPORTS: '0' },
+        { TOP_REFRESH_MINUTES: '0' }, { TOP_ODDS_CALLS_PER_MIN: '61' }, { TOP_ODDS_AGE_SCALE: '0' }]) {
         const name = Object.keys(env)[0];
         assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
     }
     assert.throws(() => loadConfig({ TOP_LEAGUES: '5,6', TOP_EXCLUDE_LEAGUES: '6' }), /league 6 is in both TOP_LEAGUES and TOP_EXCLUDE_LEAGUES/);
+    // TOP_EXCLUDE_LEAGUES: simulated and special by default; league ids, with or without them; off for none.
+    const leagues = (value) => {
+        const x = loadConfig({ TOP_EXCLUDE_LEAGUES: value });
+        return [x.TOP_EXCLUDE_LEAGUES, x.TOP_EXCLUDE_SIMULATED, x.TOP_EXCLUDE_SPECIAL];
+    };
+    assert.deepEqual(leagues('special, 566,Simulated,566'), [[566], true, true]);
+    assert.deepEqual(leagues('simulated'), [[], true, false], 'copies for special markets let in');
+    assert.deepEqual(leagues('off'), [[], false, false]);
+    assert.deepEqual(leagues('none'), [[], false, false]);
     // TOP_EXCLUDE_SPORTS: e-sports by default; sport ids, with or without esports; off for none.
     const sports = (value) => {
         const x = loadConfig({ TOP_EXCLUDE_SPORTS: value });
