@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { EVENT_FINISHED, HOLD_MAX_MS, periodScores, ResultsBook, resultsSourceOf, SOCKET_GAP_MS, unpackArgument } from '../results.js';
+import { notRealMatch } from '../top.js';
 
 // Shapes as meribets sent them on 12 Dec 2026 (lc/AD009, pc/AD009/6046, pc/AD017/1, ReceiveEventUpdates).
 const KICKOFF = 1_797_091_200_000;
@@ -238,6 +239,37 @@ test('the snapshot for /health', (t) => {
     assert.ok(s.lastUpdateAt && s.lastResultAt && s.lastListAt);
 });
 
+// What proxy.js gives the book: the top feed's settings, by default (TOP_EXCLUDE_LEAGUES=simulated,special, TOP_EXCLUDE_SPORTS=esports)
+const leftOut = (match) => notRealMatch(match, { esports: true, simulated: true, special: true });
+
+test('no real match gets a result: the site\'s copies for corners or cards (the real match\'s teams and kickoff), simulated leagues, e-sports', (t) => {
+    const { b } = book(t, { leftOut });
+    b.takeApi('/pc/AD017/1', sportNames);
+    const teams = { AF: 3875, AG: 300773, AQ: 'Arsenal', AR: 'Chelsea', AI: KICKOFF };
+    b.takeApi('/lc/AD009', { Status: 1, Data: [
+        { AA: 1, AB: 6046, AC: 538, AE: 2, ...teams, AT: 'Premier League' },
+        { AA: 2, AB: 6046, AC: 9001, AE: 2, ...teams, AT: 'Premier League - Cards and Corners' },
+        { AA: 3, AB: 6046, AC: 9002, AE: 2, AI: KICKOFF, AQ: 'Real Madrid SRL', AR: 'Barcelona SRL', AT: 'LaLiga SRL' },
+        { AA: 4, AB: 6046, AC: 9003, AE: 2, AI: KICKOFF, AQ: 'Arsenal (Kray)', AR: 'Chelsea (Boom)', AT: 'Esoccer Battle - 8 mins play' },
+    ] });
+    // The socket's final word on each: the copy's is like the real one - its halves, FT - but it counts corners
+    b.takeSocket(updates([
+        finished(1, '2:1', '2:1 (1H 1:0, 2H 1:1)'), finished(2, '7:4', '7:4 (1H 3:2, 2H 4:2)'),
+        finished(3, '2:2', '2:2 (1H 1:1, 2H 1:1)'), finished(4, '5:3', '5:3 (1H 2:2, 2H 3:1)'),
+    ]));
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.league, r.home, r.away, r.score]), [[1, 'Premier League', 'Arsenal', 'Chelsea', '2:1']],
+        'the real match only: a reader matching by teams and kickoff finds no corner count');
+    assert.deepEqual(b.read({ sportId: 6046, inferred: false }).results.map((r) => r.id), [1]);
+    const s = b.snapshot({ enabled: true });
+    assert.deepEqual([s.results, s.leftOut, s.ofUnknownSport], [1, { 'special markets': 1, simulated: 1, esports: 1 }, 0], 'kept, counted, never shown');
+    assert.equal(b.results.size, 4, 'kept as they came: a setting let in shows them');
+
+    const all = book(t, { leftOut: (match) => notRealMatch(match, {}) }).b; // TOP_EXCLUDE_LEAGUES=off, TOP_EXCLUDE_SPORTS=off
+    all.takeApi('/lc/AD009', { Status: 1, Data: [{ AA: 2, AB: 6046, AC: 9001, AE: 2, ...teams, AT: 'Premier League - Cards and Corners' }] });
+    all.takeSocket(updates([finished(2, '7:4', '7:4 (1H 3:2, 2H 4:2)')]));
+    assert.deepEqual(all.read().results.map((r) => r.id), [2], 'the words off: shown, as the feed then carries their prices too');
+});
+
 // -- the live list, tracked: what ended while no socket message came --------------------------------------------------
 
 const liveEvent = (id, score, extra = {}) => ({
@@ -276,6 +308,18 @@ test('a live match that leaves the live list is a result - the score it last sho
     assert.deepEqual(snap.live, {
         tracked: 0, inferring: true, inferred: 1, confirmed: 0, wrong: 0, waiting: 1, unannounced: 1, held: 0, withdrawn: 0, listening: false,
     }, 'no socket heard at all: nothing to wait for');
+});
+
+test('a copy for special markets that leaves the live list is never guessed - the real match is', (t) => {
+    const { b, tick } = book(t, { ...inferring, leftOut });
+    b.takeApi('/lc/AD009', liveOf(liveEvent(5, '1:0'), liveEvent(6, '6:3', { AC: 9001, AT: 'Serie C - Corners' })));
+    for (let i = 0; i < 3; i++) {
+        tick(40_000);
+        b.takeApi('/lc/AD009', liveOf());
+    }
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.score, r.inferred]), [[5, '1:0', true]]);
+    assert.deepEqual([b.live.has(6), b.results.has(6)], [false, false], 'forgotten: its result would never be shown');
+    assert.deepEqual(b.snapshot({ enabled: true }).live.inferred, 1, 'and no guess counted for it');
 });
 
 test('inferring waits for the time after kickoff, needs a score, and is off when asked', (t) => {

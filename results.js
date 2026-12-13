@@ -40,6 +40,13 @@
 // Not every disappearance is a finish (a suspended or abandoned match leaves the list too), which is why such a result says
 // so, with when its score was last seen (`scoreSeenAt`): readers that want only the sure ones ask for inferred=0.
 //
+// Not every match the site lists is a real one. Its copies of leagues for special markets ("Premier League - Cards and
+// Corners") have the real match's teams and kickoff, and their score - with its halves and FT, like any other - counts
+// corners or cards ("2:2 (1H 0:1, 2H 2:1)" at 78', 12 Dec 2026). A reader that finds a match's result by its teams and
+// kickoff, as Nahubet does when it compares two boards, would take that count for the score. So the results of what the
+// top feed leaves out as no real match (`leftOut`, top.js notRealMatch: those copies, simulated leagues, e-sports) are
+// kept but never shown, and never guessed.
+//
 // The live list also shows when the socket has gone deaf: score changes in it that no ReceiveEventUpdates announced
 // (`unannounced`) mean a socket still open but no longer subscribed - proxy.js then rebuilds the session page.
 import fs from 'node:fs';
@@ -96,7 +103,7 @@ export class ResultsBook {
      */
     constructor({
         keepMs, file = null, maxEvents = 50_000, sports = null, inferAfterMs = null, confirmMs = 30_000, resumeGraceMs = 2 * 60_000,
-        gapWaitMs = 10 * 60_000, now = Date.now, logger = { info() {}, warn() {} },
+        gapWaitMs = 10 * 60_000, leftOut = null, now = Date.now, logger = { info() {}, warn() {} },
     }) {
         this.keepMs = keepMs;
         this.file = file;
@@ -105,6 +112,9 @@ export class ResultsBook {
         this.confirmMs = confirmMs;
         this.resumeGraceMs = resumeGraceMs; // after a gap, the socket listening again: no guess for this long - it may speak of the match
         this.gapWaitMs = gapWaitMs; // in a gap, a match that left the list waits this long for the socket to come back
+        // (result or live match) -> why it is no real match (top.js notRealMatch: e-sports, simulated, special markets) or
+        // null: its result is never shown, and it is never guessed
+        this.leftOut = leftOut;
         this.onChange = null;      // called when a result is made or changed (proxy.js saves it soon after)
         this.live = new Map();     // event id -> the live match as last listed (+ score, seenAt, missingSince): who may have ended
         this.inferred = 0;         // results made from the live list ...
@@ -178,6 +188,11 @@ export class ResultsBook {
         for (const [id, e] of this.live) {
             if (listed.has(id)) continue;
             if (this.results.has(id)) {
+                this.live.delete(id);
+                this.dirty = true;
+                continue;
+            }
+            if (this.leftOut?.(e)) { // no real match (a copy for corners or cards...): its result would never be shown
                 this.live.delete(id);
                 this.dirty = true;
                 continue;
@@ -292,8 +307,16 @@ export class ResultsBook {
         return this.wanted === null || sportId === null || sportId === undefined || this.wanted.has(sportId);
     }
 
-    /** Whether a result is shown: of a sport read (with SPORTS, its sport must be known). */
+    /**
+     * Whether a result is shown: of a sport read (with SPORTS, its sport must be known), and of a real match - not left out
+     * (`leftOut`: a copy of a league for special markets, whose score counts corners or cards; a simulated league; e-sports).
+     */
     shows(r) {
+        return this.ofSportRead(r) && !this.leftOut?.(r);
+    }
+
+    /** Whether a result is of a sport read (with SPORTS, its sport must be known). */
+    ofSportRead(r) {
         return this.wanted === null || this.wanted.has(r.sportId);
     }
 
@@ -461,12 +484,19 @@ export class ResultsBook {
     }
 
     snapshot({ enabled }) {
-        const results = [...this.results.values()].filter((r) => this.shows(r));
+        const ofSports = [...this.results.values()].filter((r) => this.ofSportRead(r));
+        const leftOut = {}; // why -> how many: kept, never shown - no real matches
+        const results = ofSports.filter((r) => {
+            const why = this.leftOut?.(r) ?? null;
+            if (why) leftOut[why] = (leftOut[why] ?? 0) + 1;
+            return !why;
+        });
         return {
             enabled,
             results: results.length,
             // Kept but not shown (with SPORTS): no list has shown their match yet, so their sport is not known
-            ofUnknownSport: this.results.size - results.length,
+            ofUnknownSport: this.results.size - ofSports.length,
+            leftOut,
             withoutNames: results.filter((r) => r.home === null).length,
             corrected: results.filter((r) => r.corrections > 0).length,
             lastSeq: this.seq,

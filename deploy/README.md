@@ -183,7 +183,8 @@ No answer has another sport:
   answers `404`, even with `live=`.
 - **`/api/results`:** football results only. A result whose match no list has shown yet is kept but
   not shown until a list shows it (`/health` counts these as `results.ofUnknownSport`). A result of
-  another sport is dropped.
+  another sport is dropped. Nor is there a result for what is no real match - the site's copies of leagues
+  for corners or cards, simulated leagues, e-soccer ("Finished matches" below).
 - **Passed on as the site sends them:** `/api/fetch` (any endpoint you ask for), `/api/ws/messages`
   (the session page's socket) and the session page itself, which loads what a visitor's page loads.
 
@@ -327,7 +328,9 @@ every `TOP_REFRESH_MINUTES` (2), from the same cached lists and names as `/api/m
 How many there are is the site's to say: its football list (`/pc/AD009/6046`, the only list of upcoming
 matches its pages use) held about 560 matches within 14 days on 12 Dec 2026, and some more further out. The
 feed takes every one of them that kicks off within `TOP_DAYS` (30) and is no simulated or special-markets
-league (below); 1600 is room to spare, priced in time (see Odds).
+league (below); 1600 is room to spare, priced in time (see Odds). UEFA's club competitions are taken like
+any league ("UEFA Champions League", league 566): the site listed the Champions League's round of 20 Jan
+2027 on 12 Dec, 38 days ahead, so it comes into the feed 30 days before it is played.
 
 ```bash
 curl -s --compressed "127.0.0.1:8080/api/top"                        # the whole feed, best league first, with main odds
@@ -375,14 +378,15 @@ What is never taken:
   at the same time as the real match, and its score counts corners or cards. A reader that matches by team
   names and kickoff (Nahubet does) would take it for the real match: two copies of one match, or corner
   prices and a corner count for it. Add league ids after the words: `simulated,special,566`. A list without
-  a word lets those leagues in (last, as in 4.), and `off` leaves no league out.
+  a word lets those leagues in (last, as in 4.), and `off` leaves no league out. What the words leave out
+  gets no result at `/api/results` either ("Finished matches" below); league ids leave only prices out.
 - **`TOP_EXCLUDE_SPORTS`:** these sports. By default it is `esports`: every e-sport the site lists,
   recognised by its name. On 12 Dec 2026 there were at least 30, among them CS:GO, Dota 2, League of Legends,
   Valorant, FIFA, E-Football and E-Basketball. It also covers e-sport leagues the site files under a real
   sport ("Esoccer Battle" under football) - all it leaves out while mr-r reads football only (`SPORTS`,
   above). Add sport ids after it, as `sportId` in `/api/top/leagues?all=1`
   gives them: `esports,11` leaves boxing out too. A list without `esports` lets e-sports in, and `off` leaves
-  no sport out.
+  no sport out. While `esports` is in it, e-sports get no result at `/api/results` either.
 - **`TOP_SPORTS`, when set:** every sport not in it. An e-sport listed there is taken all the same.
 
 A league in `TOP_LEAGUES` is always taken, whatever these say. Leagues are taken whole, best first, while
@@ -504,6 +508,17 @@ kept as `results.json.bak`. A file that cannot be read (a disk that filled up, a
 longer means starting from nothing: the proxy logs it and reads the copy before it.
 
 Only the sports mr-r reads have results - football by default (`SPORTS`, above).
+
+**No result for what is no real match.** The site lists copies of real leagues for special markets
+("Premier League - Cards and Corners": the same teams at the same time as the real match), and its socket
+ends them like real matches - with both halves and `FT` - but their score counts corners or cards (`2:2 (1H
+0:1, 2H 2:1)` at 78', 12 Dec 2026). A reader that finds a match's result by its teams and kickoff would take
+that count for the match's score. Nahubet does find results that way: it compares mr-r's and mr-p's scores
+of the matches both list, and settles on one board's score alone when the other has none, so a corner count
+could settle bets. So what the top feed leaves out as no real match gets no result either: by default the
+copies for special markets and the simulated leagues (`TOP_EXCLUDE_LEAGUES=simulated,special`), and e-sports
+(`TOP_EXCLUDE_SPORTS=esports`: e-soccer is filed under football). Their results are kept but never shown,
+and none is guessed from the live list. `/health` counts them under `results.leftOut`, by kind.
 
 Who played comes from the site's match lists. So that every match has its names when it ends, not
 only those of the pages the session page shows, the proxy reads its pre-match lists

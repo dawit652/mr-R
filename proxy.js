@@ -26,7 +26,7 @@ import {
     ALL_ODDS_PATH, BATCH, FORM_TYPE, KEYS_PATH, LIVE_ALL_ODDS_PATH, LIVE_LIST_PATH, MAIN_ODDS_PATH, MARKET_NAMES_PATH,
     decryptAnswer, eventMarkets, formEncode, marketNamesOf, oddsByEvent, parseKeys, requestBody,
 } from './odds.js';
-import { POPULAR_LEAGUES_FORM, POPULAR_LEAGUES_PATH, TopFeed, WEIGHTS, popularLeaguesOf, rankLeagues, selectTop } from './top.js';
+import { POPULAR_LEAGUES_FORM, POPULAR_LEAGUES_PATH, TopFeed, WEIGHTS, notRealMatch, popularLeaguesOf, rankLeagues, selectTop } from './top.js';
 import zlib from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
@@ -134,6 +134,11 @@ const results = new ResultsBook({
     inferAfterMs: config.RESULTS_INFER_MS, confirmMs: Math.min(30_000, (config.RESULTS_LIVE_MS || 60_000) / 2), // two lists this far apart
     resumeGraceMs: 2 * (config.RESULTS_LIVE_MS || 60_000), // a socket listening again after a gap: two lists' time to speak of a match
     gapWaitMs: 10 * (config.RESULTS_LIVE_MS || 60_000), // a socket down: ten lists' time to come back before what left is guessed
+    // What the top feed leaves out as no real match gets no result either: a copy of a league for corners or cards has the
+    // real match's teams and kickoff, and its score counts those (results.js)
+    leftOut: (match) => notRealMatch(match, {
+        esports: config.TOP_EXCLUDE_ESPORTS, simulated: config.TOP_EXCLUDE_SIMULATED, special: config.TOP_EXCLUDE_SPECIAL,
+    }),
 });
 const resultsOnDisk = results.load();
 const top = new TopFeed({ file: config.TOP_ENABLED ? config.TOP_FILE : null, oddsAgeScale: config.TOP_ODDS_AGE_SCALE, logger });
@@ -3173,10 +3178,14 @@ server = app.listen(PORT, HOST, async (err) => {
     } else {
         log('[feed] off (FEED_SPORTS=off): only what the session page asks for itself is recorded');
     }
+    const listed = (items) => (items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : items.join(''));
     if (config.RESULTS_ENABLED) {
         log(`[results] finished matches from the session page's socket, kept ${config.RESULTS_KEEP_MS / 3_600_000}h in `
             + `${relative(config.RESULTS_FILE)}${resultsOnDisk ? ` (${resultsOnDisk.results} read back, ${resultsOnDisk.live} live matches tracked${
                 resultsOnDisk.file === config.RESULTS_FILE ? '' : `, from ${relative(resultsOnDisk.file)}`})` : ''}: GET /api/results?since=0`);
+        const noResults = listed([config.TOP_EXCLUDE_SPECIAL ? "the site's copies of leagues for special markets (their score counts corners or cards)" : null,
+            config.TOP_EXCLUDE_SIMULATED ? 'simulated leagues' : null, config.TOP_EXCLUDE_ESPORTS ? 'e-sports' : null].filter(Boolean));
+        if (noResults) log(`[results] no result is given for ${noResults}: no real matches (TOP_EXCLUDE_LEAGUES, TOP_EXCLUDE_SPORTS)`);
         if (config.RESULTS_LIVE_MS) {
             log(`[results] the live list is read every ${config.RESULTS_LIVE_MS / 1000} s (RESULTS_LIVE_SECONDS)${config.RESULTS_INFER_MS === null
                 ? ' to track the live matches; a match that leaves it is not taken for finished (RESULTS_INFER_MINUTES=off)'
@@ -3192,7 +3201,6 @@ server = app.listen(PORT, HOST, async (err) => {
             : '[results] RESULTS_REFRESH_MINUTES=0: results get the names of the lists the session pages and /api/matches load, only');
     }
     if (config.TOP_ENABLED) {
-        const listed = (items) => (items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : items.join(''));
         const topLeftOut = listed([config.TOP_EXCLUDE_ESPORTS ? 'e-sports' : null, config.TOP_EXCLUDE_SPORTS.length ? `sports ${config.TOP_EXCLUDE_SPORTS.join(', ')}` : null]
             .filter(Boolean));
         const leaguesLeftOut = listed([config.TOP_EXCLUDE_SIMULATED ? 'simulated leagues' : null,

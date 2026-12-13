@@ -1163,6 +1163,29 @@ async function mockResultsSafetyNet({ upstream, launch, direct, ports, tmp }) {
     const restored = await c.json('/api/results');
     check(/ignoring .*results\.json/.test(third.log()) && /read the copy before it instead/.test(third.log()) && restored.results?.length >= 2,
         `results.json unreadable: the proxy started all the same and read results.json.bak (${restored.results?.length} results: ${restored.results?.map((r) => r.id).join(', ')})`);
+
+    section('no result for what is no real match: a copy of a league for corners (the same teams, the same kickoff) and e-soccer end with halves and FT');
+    const [REAL, COPY, ESOCCER] = [33_100_003, 33_100_006, 33_100_007];
+    const kickoff = Date.now() - 100 * 60_000;
+    const sameMatch = { AI: kickoff, AQ: 'Net Home 3', AR: 'Net Away 3' };
+    upstream.setMeribetsLive([live(REAL, '1:1', sameMatch), live(COPY, '4:2', { ...sameMatch, AC: 3501, AT: 'Net League - Cards and Corners' }),
+        live(ESOCCER, '5:3', { AC: 3502, AT: 'Esoccer Battle - 8 mins play' })]);
+    c = client(third.url);
+    health = await waitFor((h) => h.results?.live?.tracked >= 3);
+    const ended = (id, score, halves) => ({ AA: id, AB: score, AD: `${score} (${halves})`, AE: '90', AF: 'FT', AH: false, AI: 3 });
+    upstream.sendSocketText(`${JSON.stringify({ type: 1, target: 'ReceiveEventUpdates', arguments: [[
+        ended(REAL, '2:1', '1H 1:0, 2H 1:1'), ended(COPY, '7:4', '1H 3:2, 2H 4:2'), ended(ESOCCER, '5:3', '1H 2:2, 2H 3:1'),
+    ], false] })}\x1e`);
+    health = await waitFor((h) => h.results?.leftOut?.['special markets'] >= 1 && h.results.leftOut.esports >= 1);
+    const shown = (await c.json('/api/results')).results ?? [];
+    const real = shown.find((r) => r.id === REAL);
+    check(real?.score === '2:1' && real.period === 'FT' && real.home === 'Net Home 3' && !shown.some((r) => r.id === COPY || r.id === ESOCCER),
+        `/api/results: the real match ${real?.home} v ${real?.away} ${real?.score} ${real?.period}; the copy for corners and the e-soccer match not given `
+        + `(${shown.map((r) => r.id).join(', ')})`);
+    check(health.results?.leftOut?.['special markets'] === 1 && health.results.leftOut.esports === 1,
+        `/health results.leftOut: ${JSON.stringify(health.results?.leftOut)}`);
+    check(/\[results\] no result is given for the site's copies of leagues for special markets .*, simulated leagues and e-sports: no real matches/.test(third.log()),
+        'the startup log says which matches get no result');
     done(third);
 }
 

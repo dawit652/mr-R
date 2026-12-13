@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-    KEPT_BONUS, ODDS_AGES, POPULAR_LEAGUES_FORM, TopFeed, WEIGHTS, demotedFor, isEsports, oddsTargetMs, popularLeaguesOf, rankLeagues, selectTop,
+    KEPT_BONUS, ODDS_AGES, POPULAR_LEAGUES_FORM, TopFeed, WEIGHTS, demotedFor, isEsports, notRealMatch, oddsTargetMs, popularLeaguesOf, rankLeagues, selectTop,
 } from '../top.js';
 import { formEncode } from '../odds.js';
 
@@ -186,6 +186,25 @@ test('TOP_EXCLUDE_LEAGUES=simulated,special: no simulated leagues and no copies 
         'a pinned league is taken whatever it is');
     assert.deepEqual(rank({})[1], [], 'off: every league ranked, the demoted ones last');
     assert.deepEqual(rank({ excludeSpecial: true, exclude: [20] })[1], [[20, 'TOP_EXCLUDE_LEAGUES'], [50, SPECIAL]], 'its id named: the id says why');
+});
+
+test('notRealMatch: what the feed leaves out as no real match, by the same settings - so that the results leave it out too', () => {
+    const all = { esports: true, simulated: true, special: true };
+    assert.equal(notRealMatch({ league: 'Premier League - Cards and Corners', sport: 'Football' }, all), 'special markets');
+    assert.equal(notRealMatch({ league: 'Premier League', listName: 'Premier League Bookings' }, all), 'special markets', 'either name tells');
+    assert.equal(notRealMatch({ league: 'LaLiga SRL', sport: 'Football' }, all), 'simulated');
+    assert.equal(notRealMatch({ league: 'Esoccer Battle - 8 mins play', sport: 'Football' }, all), 'esports', 'e-soccer filed under football');
+    assert.equal(notRealMatch({ league: 'Major League', sport: 'Counter-Strike: GO (CS:GO)' }, all), 'esports');
+    // UEFA's three club competitions, as the site names them (league 566: "UEFA Champions League", 12 Dec 2026), and others
+    for (const league of ['UEFA Champions League', 'UEFA Europa League', 'UEFA Conference League', 'UEFA Europa Conference League',
+        'Premier League', 'Copa del Rey', 'Primera Nacional']) {
+        assert.equal(notRealMatch({ league, sport: 'Football' }, all), null, league);
+    }
+    assert.equal(notRealMatch({ league: 'Premier League - Cards and Corners' }, { esports: true, simulated: true }), null, 'special let in');
+    assert.equal(notRealMatch({ league: 'LaLiga SRL' }, { special: true }), null, 'simulated let in');
+    assert.equal(notRealMatch({ league: 'Esoccer Battle - 8 mins play' }, { simulated: true }), 'simulated', 'e-sports let in: still simulated');
+    assert.equal(notRealMatch({ league: 'Esoccer Battle - 8 mins play' }, {}), null, 'every setting off');
+    assert.equal(notRealMatch({}, all), null, 'no names: nothing to say');
 });
 
 test('the feed: a selection comes in with change numbers, in rank order; one that changes nothing changes no version', () => {

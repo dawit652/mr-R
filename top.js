@@ -16,7 +16,8 @@
 // league in TOP_LEAGUES is taken all the same. Simulated leagues ("Cyber Tennis AO2 Matches - Clay", "Volta Bundesliga
 // 2x3", "LaLiga SRL") and the site's copies of real leagues for special markets ("Premier League - Cards and Corners":
 // the same teams at the same time, their score counting corners or cards) are no real matches: TOP_EXCLUDE_LEAGUES
-// leaves both out by default (simulated, special). Let in, they come after every other league.
+// leaves both out by default (simulated, special), and GET /api/results gives no result for them, nor for e-sports
+// (notRealMatch). Let in, they come after every other league.
 //
 // The others are ranked by a score of 0-100, shown at GET /api/top/leagues:
 //     45 x depth   the median odd count of its matches, on a log scale: 400 or more is 1
@@ -118,6 +119,21 @@ const esportLeague = (...names) => names.some((name) => typeof name === 'string'
 /** Whether a league is an e-sport's: by its sport's name, or by its own (`league`, `listName`). */
 export function isEsports({ sport = null, league = null, listName = null } = {}) {
     return esportSport(sport) || esportLeague(league, listName);
+}
+
+/**
+ * Why a match is no real match, as the feed's settings leave such leagues out - 'esports' (TOP_EXCLUDE_SPORTS=esports),
+ * 'simulated' or 'special markets' (TOP_EXCLUDE_LEAGUES=simulated,special) - else null. A result of one is no match's
+ * result either: a copy for special markets has the real match's teams and kickoff, and its score, with its two halves and
+ * FT like any other, counts corners or cards ("Premier League - Cards and Corners" 2:2 at 78', 12 Dec 2026). proxy.js
+ * leaves them out of GET /api/results with it, so that no reader takes such a count for the match's score.
+ */
+export function notRealMatch({ sport = null, league = null, listName = null } = {}, { esports = false, simulated = false, special = false } = {}) {
+    if (esports && isEsports({ sport, league, listName })) return 'esports';
+    const demoted = demotedFor(league, listName, sport);
+    if (demoted === 'simulated' && simulated) return 'simulated';
+    if (demoted === 'special markets' && special) return 'special markets';
+    return null;
 }
 
 const median = (sorted) => (sorted.length ? (sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2) : 0);
