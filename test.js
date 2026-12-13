@@ -1166,6 +1166,117 @@ async function mockResultsSafetyNet({ upstream, launch, direct, ports, tmp }) {
     done(third);
 }
 
+async function mockNetworkOutage({ upstream, launch, direct, ports }) {
+    console.log('\n===== mock: the socket and the network - a closed socket rebuilt in seconds, an outage waited out and caught up on =====');
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    const kickedOff = Date.now() - 100 * 60_000; // 100 minutes ago
+    const live = (id, score) => ({
+        AA: id, AB: MERIBETS_FOOTBALL, AC: 3600, AD: 97257, AE: 2, AF: id, AG: id + 1, AI: kickedOff, AJ: false, AO: score,
+        AQ: `Out Home ${id % 100}`, AR: `Out Away ${id % 100}`, AT: 'Outage League',
+    });
+    const [E, F, G, H, I] = [33_200_001, 33_200_002, 33_200_003, 33_200_004, 33_200_005];
+    upstream.setMeribetsLive([live(E, '0:0'), live(F, '1:1'), live(G, '2:0'), live(H, '0:1'), live(I, '1:2')]);
+    // The site checked every second, a page without an open socket rebuilt 3 s after one closed - and WS_STALE_SEC long, so
+    // that only the new ways can be what rebuilds it.
+    const proxy = launch('network', ports.instances[10], {
+        ...direct, TARGET_API_BASE: apiBase, MATCHES_ENABLED: 'off', ODDS_ENABLED: 'off', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0',
+        RESULTS_LIVE_SECONDS: '1', RESULTS_INFER_MINUTES: '80', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+        NETWORK_CHECK_SEC: '1', WS_REOPEN_SEC: '3', WS_STALE_SEC: '600', WATCHDOG_INTERVAL_MS: '1000',
+    });
+    const c = client(proxy.url);
+    const done = async () => {
+        await upstream.setDown(false);
+        upstream.setMeribetsLive();
+        proxy.kill();
+    };
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (NETWORK_CHECK_SEC=1, WS_REOPEN_SEC=3, WS_STALE_SEC=600)')) return done();
+    const waitFor = async (what, ms = 30_000) => {
+        let last;
+        for (const giveUpAt = Date.now() + ms; Date.now() < giveUpAt; await sleep(250)) {
+            last = await c.json('/health').catch(() => null);
+            if (last && what(last)) break;
+        }
+        return last;
+    };
+    const logSince = (mark) => proxy.log().slice(mark);
+    const resultOf = async (id) => (await c.json('/api/results')).results?.find((r) => r.id === id);
+
+    section('the network check: the site can be reached, every second');
+    let health = await waitFor((h) => h.network?.state === 'up' && h.session?.websocket?.open?.length >= 1 && h.results?.live?.tracked >= 5);
+    check(health.network?.state === 'up' && health.network.checksBelieved === true && health.network.everySec === 1
+        && health.network.target === `127.0.0.1:${ports.site}` && health.network.failures === 0,
+    `/health network: ${health.network?.state}, ${health.network?.target} every ${health.network?.everySec}s, ${health.network?.checks} checks, ${health.network?.failures} failed`);
+    check(/\[network\] 127\.0\.0\.1:\d+ checked every 1s \(NETWORK_CHECK_SEC\)/.test(proxy.log())
+        && /none open 3s later is rebuilt then \(WS_REOPEN_SEC\)/.test(proxy.log()), 'the startup log says what is watched');
+
+    section("the page's socket closes and the page opens none: the session rebuilt within seconds, not after WS_STALE_SEC");
+    const firstId = health.session.id;
+    let mark = proxy.log().length;
+    let t0 = Date.now();
+    upstream.dropSockets();
+    health = await waitFor((h) => h.session?.id > firstId && h.session.websocket?.open?.length >= 1, 25_000);
+    check(health.session?.id > firstId && health.session.websocket?.open?.length >= 1
+        && /session #\d+'s WebSocket closed, and it opened none in 3s - rebuilding it/.test(logSince(mark)),
+    `session #${firstId} -> #${health.session?.id} with its socket open again, ${Math.round((Date.now() - t0) / 1000)}s after the socket was cut`);
+    check(health.network?.state === 'up' && health.network.failures === 0 && health.status === 'ready',
+        `the network was never in doubt (${health.network?.state}, ${health.network?.failures} failed checks), status ${health.status}`);
+
+    section('the network goes down: noticed in seconds; nothing rebuilt or read while it is, and the proxy keeps answering');
+    const beforeDown = health.session.id;
+    mark = proxy.log().length;
+    t0 = Date.now();
+    await upstream.setDown(true);
+    health = await waitFor((h) => h.network?.state === 'down', 15_000);
+    check(health.network?.state === 'down' && health.status === 'degraded'
+        && /\[network\] the site cannot be reached: no connection to 127\.0\.0\.1 since \S+ \(ECONNREFUSED: connection refused\)/.test(logSince(mark)),
+    `down after ${Math.round((Date.now() - t0) / 1000)}s: /health network ${health.network?.state}, status ${health.status}, last error "${health.network?.lastError}"`);
+    const runsWhileDown = health.results?.poller?.runs;
+    upstream.setMeribetsLive([live(F, '1:1'), live(G, '2:0'), live(H, '0:1'), live(I, '1:2')]); // E ends during the outage
+    await sleep(5000);
+    health = await c.json('/health');
+    const answer = await c.get('/api/results');
+    check(health.results?.poller?.runs === runsWhileDown && health.session?.id === beforeDown && answer.status === 200,
+        `in 5 s down: ${health.results?.poller?.runs - runsWhileDown} live list reads, session #${health.session?.id} kept, /api/results answers ${answer.status}`);
+    const whileDown = logSince(mark).split('[network] the site cannot be reached')[1] ?? '';
+    check(!/refreshing \(|refresh failed|in a new browser/.test(whileDown), 'no session rebuild tried while the site cannot be reached, no new browser');
+
+    section('the network is back: noticed in a second, the page rebuilt (its socket was cut), the live list read at once');
+    mark = proxy.log().length;
+    t0 = Date.now();
+    await upstream.setDown(false);
+    health = await waitFor((h) => h.network?.state === 'up' && h.session?.id > beforeDown && h.session.websocket?.open?.length >= 1
+        && h.results?.live?.inferred >= 1, 30_000);
+    const back = logSince(mark);
+    check(health.network?.state === 'up' && health.network.outages === 1 && health.network.lastOutage?.endedBy === 'check'
+        && /\[network\] the site can be reached again after \d+s - catching up/.test(back),
+    `up again: outage of ${health.network?.lastOutage?.sec}s, ended by a check (${health.network?.lastOutage?.endedBy})`);
+    check(health.session?.id > beforeDown && /refreshing \(its WebSocket did not come back with the network\)/.test(back),
+        `session #${beforeDown} -> #${health.session?.id} ${Math.round((Date.now() - t0) / 1000)}s after: rebuilt because its socket did not come back`);
+    const e = await resultOf(E);
+    check(e?.inferred === true && e.score === '0:0' && e.home === 'Out Home 1' && new Date(health.results?.poller?.lastOkAt).getTime() > t0,
+        `E, which ended during the outage, is a result: ${e?.home} v ${e?.away} ${e?.score} (inferred ${e?.inferred}); live list read again at ${health.results?.poller?.lastOkAt}`);
+
+    section("the new page's socket works: a match it announces is a result");
+    upstream.sendSocketText(`${JSON.stringify({
+        type: 1, target: 'ReceiveEventUpdates', arguments: [[{ AA: F, AB: '2:1', AD: '2:1 (1H 1:1, 2H 1:0)', AE: '90', AF: 'FT', AH: false, AI: 3 }], false],
+    })}\x1e`);
+    health = await waitFor((h) => h.results?.results >= 2, 10_000);
+    const f = await resultOf(F);
+    check(f?.inferred === false && f.score === '2:1' && f.period === 'FT', `F announced on the new socket: ${f?.score} ${f?.period}, inferred ${f?.inferred}`);
+    check(health.status === 'ready', `status ${health.status} again`);
+
+    section('a deaf socket: open, but the live list shows score changes it never announces - the page is rebuilt to subscribe again');
+    const beforeDeaf = health.session.id;
+    mark = proxy.log().length;
+    upstream.setMeribetsLive([live(G, '3:0'), live(H, '1:1'), live(I, '1:3')]); // three goals, read in one list (cached 10 s)
+    health = await waitFor((h) => h.session?.id > beforeDeaf, 25_000);
+    check(health.session?.id > beforeDeaf
+        && /the live list showed \d+ score changes that the session page's socket did not announce .* rebuilding the session page/.test(logSince(mark)),
+    `session #${beforeDeaf} -> #${health.session?.id}; ${health.results?.live?.unannounced} score changes unannounced`);
+    check(!/uncaught|unhandled/i.test(proxy.log()), 'nothing uncaught in the log');
+    return done();
+}
+
 async function mockFootballOnly({ upstream, launch, direct, ports }) {
     console.log("\n===== mock: football only, as by default (SPORTS=6046): the other sports' list never asked for, no answer with another sport =====");
     const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
@@ -1551,7 +1662,7 @@ async function runMock() {
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
         : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockOdds, mockLeagues, mockResultsRefresher,
-            mockTopFeed, mockFootballOnly, mockResultsSafetyNet, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
+            mockTopFeed, mockFootballOnly, mockResultsSafetyNet, mockNetworkOutage, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {
@@ -1561,6 +1672,7 @@ async function runMock() {
             } catch (err) {
                 check(false, `${scenario.name} aborted: ${err.stack || err.message}`);
             }
+            await upstream.setDown(false);
             upstream.setApiMode('ok');
             upstream.setPageMode('normal');
             upstream.setChallenge(true);

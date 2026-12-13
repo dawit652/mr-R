@@ -235,3 +235,17 @@ test('RESULTS_LIVE_SECONDS and RESULTS_INFER_MINUTES: the live list read every m
         assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
     }
 });
+
+test('WS_REOPEN_SEC and NETWORK_CHECK_SEC: a page without an open socket rebuilt after 20 s, the site checked every 30 s', () => {
+    const d = loadConfig({});
+    assert.deepEqual([d.WS_REOPEN_MS, d.NETWORK_CHECK_MS], [20_000, 30_000]);
+    const set = loadConfig({ WS_REOPEN_SEC: '5', NETWORK_CHECK_SEC: '0.5' });
+    assert.deepEqual([set.WS_REOPEN_MS, set.NETWORK_CHECK_MS], [5_000, 500]);
+    const off = loadConfig({ WS_REOPEN_SEC: '0', NETWORK_CHECK_SEC: '0' });
+    assert.deepEqual([off.WS_REOPEN_MS, off.NETWORK_CHECK_MS], [0, 0], '0: off');
+    for (const env of [{ WS_REOPEN_SEC: '-1' }, { WS_REOPEN_SEC: '3601' }, { WS_REOPEN_SEC: 'soon' }, { NETWORK_CHECK_SEC: '-1' },
+        { NETWORK_CHECK_SEC: '3601' }, { NETWORK_CHECK_SEC: 'often' }]) {
+        const name = Object.keys(env)[0];
+        assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
+    }
+});

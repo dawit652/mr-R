@@ -242,6 +242,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         meribetsPopular: [],   // what POST /pc/AD032 lists: the site's popular leagues ({ AC league, AD sequence, ... })
         meribetsExtra: { matches: [], sports: {} }, // more pre-match matches, and their sports' names (setMeribetsExtra)
         meribetsLive: null,    // the live list as the site sends it (setMeribetsLive); null: the mock's own two live matches
+        down: false,           // true: the site and its API are off the network (setDown)
         feedRequests: 0,       // subscribeToSports requests received
         lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
@@ -506,6 +507,31 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         // More matches ({ inHours, AA id, AB sport, AC league, AD country, AT league name, ...; live: true for the live list }) and sport names ({ id: name })
         setMeribetsExtra: ({ matches = [], sports = {} } = {}) => { state.meribetsExtra = { matches, sports }; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
+        // true: the site and its API off the network, as when this server's network (or the site) goes down - no connection
+        // is taken and every open one, sockets included, is cut. false: both listen again on the same ports.
+        setDown: async (down) => {
+            const own = servers.filter(([port]) => port === sitePort || port === apiPort);
+            if (down) {
+                for (const socket of upgraded) socket.destroy();
+                await Promise.all(own.map(([, server]) => new Promise((resolve) => {
+                    if (!server.listening) return resolve();
+                    server.close(() => resolve());
+                    server.closeAllConnections?.();
+                    return undefined;
+                })));
+            } else {
+                await Promise.all(own.map(([port, server]) => new Promise((resolve, reject) => {
+                    if (server.listening) return resolve();
+                    server.once('error', reject);
+                    server.listen(port, '127.0.0.1', () => {
+                        server.off('error', reject);
+                        resolve();
+                    });
+                    return undefined;
+                })));
+            }
+            state.down = down;
+        },
         // A text frame to every open socket - e.g. a SignalR record, as meribets' socket sends them ({...}\x1e)
         sendSocketText: (text) => { for (const socket of upgraded) if (!socket.destroyed) socket.write(wsFrame(1, Buffer.from(text))); },
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },

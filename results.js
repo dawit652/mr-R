@@ -28,6 +28,9 @@
 //
 // Not every disappearance is a finish (a suspended or abandoned match leaves the list too), which is why such a result says
 // so, with when its score was last seen (`scoreSeenAt`): readers that want only the sure ones ask for inferred=0.
+//
+// The live list also shows when the socket has gone deaf: score changes in it that no ReceiveEventUpdates announced
+// (`unannounced`) mean a socket still open but no longer subscribed - proxy.js then rebuilds the session page.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -37,6 +40,7 @@ export { EVENT_FINISHED };
 const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
 const PRUNE_EVERY_MS = 30_000;
 const LIVE_MAX_AGE_MS = 12 * 3_600_000; // a tracked live match that never ended in sight is forgotten this long after its kickoff
+const RECENT_LIST_MS = 5 * 60_000; // a score change counts as unannounced only against a list read this recently
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
 const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const int = (v) => (Number.isSafeInteger(Number(v)) && v !== null && v !== '' ? Number(v) : null);
@@ -97,6 +101,9 @@ export class ResultsBook {
         this.seq = 0;              // number of the newest change to a result
         this.dirty = false;
         this.lastUpdateAt = 0;     // last ReceiveEventUpdates message
+        // Score changes the live list showed since the last ReceiveEventUpdates: a socket that announces none of several has
+        // lost its subscription (proxy.js rebuilds the session page then)
+        this.unannounced = 0;
         this.lastResultAt = 0;     // last change to a result
         this.lastListAt = 0;       // last match list taken in
         this.errors = 0;
@@ -134,6 +141,8 @@ export class ResultsBook {
             if (!this.wants(info.sportId) || this.results.has(info.id)) continue;
             const known = this.live.get(info.id);
             if (!known || known.score !== info.score) this.dirty = true; // what is saved of the live matches: who, and the score
+            // A change since a recent list (not one read back from the file hours later) that the socket should have announced
+            if (known?.score && info.score && known.score !== info.score && at - known.seenAt <= RECENT_LIST_MS) this.unannounced++;
             this.live.set(info.id, {
                 ...known, ...Object.fromEntries(Object.entries(info).filter(([, v]) => v !== null)),
                 firstSeenAt: known?.firstSeenAt ?? at, seenAt: at, missingSince: null,
@@ -211,6 +220,7 @@ export class ResultsBook {
                 const updates = unpackArgument(args[0], compressed);
                 if (!Array.isArray(updates)) return 0;
                 this.lastUpdateAt = this.now();
+                this.unannounced = 0;
                 let changed = 0;
                 for (const u of updates) changed += this.update(u) ? 1 : 0;
                 return changed;
@@ -355,7 +365,8 @@ export class ResultsBook {
             knownEvents: this.events.size,
             // The live list tracked: matches live now, results made from it and how many of those the socket confirmed or corrected
             live: { tracked: this.live.size, inferring: this.inferAfterMs !== null, inferred: this.inferred,
-                confirmed: this.inferredConfirmed, wrong: this.inferredWrong, waiting: results.filter((r) => r.inferred === true).length },
+                confirmed: this.inferredConfirmed, wrong: this.inferredWrong, waiting: results.filter((r) => r.inferred === true).length,
+                unannounced: this.unannounced },
             keepHours: this.keepMs / 3_600_000,
             errors: this.errors,
             lastError: this.lastError && { ...this.lastError, at: iso(this.lastError.at) },

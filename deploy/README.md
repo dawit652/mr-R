@@ -520,8 +520,17 @@ curl -s "127.0.0.1:8080/api/results?since=57&sport=6046"  # football results tha
   list; `limit=` 1-5000 (default 500). Reading makes no upstream call. `GET /health` shows the counts
   under `results` (`lastUpdateAt`: the last live update the socket brought - old means the page sees no
   matches; `knownEvents`: matches whose names are known; `live`: the matches tracked and the results made
-  from the live list; `poller`: its runs, last success and last error - after a failure it waits longer,
-  up to 5 minutes, and goes on by itself; `refresher`: its runs, the lists it last read and its last error).
+  from the live list, and `unannounced`: score changes the live list showed since the socket last announced
+  anything; `poller`: its runs, last success and last error - after a failure it waits longer, up to 2 minutes,
+  and goes on by itself, at once when the site can be reached again after an outage; `refresher`: its runs, the
+  lists it last read and its last error).
+- **A socket that goes deaf is replaced.** The socket can stay open and keep receiving the site's pings while its
+  subscription is gone (the site may drop it when the socket reconnects): nothing then looks wrong but no match
+  is announced. The live list shows it - when it shows 3 score changes that the socket announced none of, with
+  nothing from the socket for two of its reads, the proxy logs `[results] the live list showed ... score changes
+  that the session page's socket did not announce` and rebuilds the session page, which subscribes again (at
+  most every 15 minutes, and less often - up to hourly - while rebuilding does not help: a page that never gets
+  live updates, such as one without `/sport/live` in `TARGET_THEN_PATHS`, is not reloaded over and over).
 
 ### Data over a WebSocket: GET /api/ws/messages
 
@@ -558,6 +567,13 @@ curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what 
   query string, which may carry tokens.
 - A `closed` entry followed by `opened` on the same session: the site's page reconnected its socket by
   itself and usually receives its full data again - treat what follows as fresh.
+- When a socket closes and the page has none open `WS_REOPEN_SEC` (20 s; 0 turns this off) later - it did
+  not reconnect, or gave up - the session page is rebuilt then (`[session] ... WebSocket closed, and it opened
+  none in 20s - rebuilding it`), so messages the site sends meanwhile are missed for seconds rather than
+  minutes. Pages that reconnect by themselves (SignalR's automatic reconnect tries at once and after 2, 10 and
+  30 s) are left alone; a site whose page closes its sockets by design is rebuilt at most every 2 minutes this
+  way. A closed socket may be the first sign of a network outage: that is checked at once, and nothing is
+  rebuilt while the site cannot be reached (see "Network outages").
 - If the sockets that brought data go quiet for `WS_STALE_SEC` (120 s; 0 turns this off) - dropped
   without reconnecting, or the page stuck - the watchdog rebuilds the session, so readers get
   `reset: true` and fresh data instead of old data forever. Until then `GET /health` answers
@@ -759,7 +775,7 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 | `GET /api/top/leagues?all=1` | How the top feed ranked the leagues: tier, score and its parts, matches in the feed |
 | `GET /api/results?since=<next>&sport=<id>` | Finished matches with their final scores, as the session pages saw them end ("Finished matches" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
-| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, no sports-feed snapshot for `FEED_STALE_MIN` - see `feed` - or no top-feed ranking for 15 minutes - see `top`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
+| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, no sports-feed snapshot for `FEED_STALE_MIN` - see `feed` - no top-feed ranking for 15 minutes - see `top` - or the site out of reach - see `network` and "Network outages"), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
 | `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |
 | `GET /session/status` | Cloudflare clearance present / expiry, last verified, session age, backoff state |
 | `GET /health/proxies` | Every proxy: status, failures, bench time left, its session |
@@ -832,10 +848,40 @@ is traffic to the site) and swaps it in when it is ready; requests keep using th
 then. If the new page fails - the site refuses it (403/429), or Chrome had to be replaced - the old
 page keeps serving (its WebSocket feed too) and the refresh is tried again later. Sessions also
 refresh on their own: every `SESSION_MAX_AGE_MIN`, when the clearance cookie expires, when the
-WebSocket feed goes silent, and when the watchdog finds a page stuck - never while the 403/429 gate
-is closed.
+WebSocket feed goes silent, when the page's socket closed and none was open `WS_REOPEN_SEC` later,
+when the socket announces none of the score changes the live list shows, when the network comes back
+and the page's socket did not, and when the watchdog finds a page stuck - never while the 403/429 gate
+is closed or the site cannot be reached. A page load that fails with the site's own error page (HTTP
+5xx) or while the site cannot be reached is not held against Chrome: no new browser is launched over it.
 Only use `resetBackoff=1` after changing something (e.g. a new proxy or a slower pace) - otherwise
 the next calls are likely blocked again and the pause starts over.
+
+## Network outages
+
+Every `NETWORK_CHECK_SEC` (30; 0 turns it off) the proxy checks that the site's API host can be reached:
+a TCP connection to it (`api.meribets.com:443`), its name lookup included, closed at once - no request, so
+the site sees no call. A closed socket or a failed page load is checked at once as well. Two failed checks
+in a row, once one has worked since the start, mean the site cannot be reached - this server's network is
+down, or the site is:
+
+- The log says `[network] the site cannot be reached: no connection to ... since ... (ENOTFOUND: its name
+  does not resolve)` - or `ECONNREFUSED`, `ETIMEDOUT`, `ENETUNREACH`... - and again every 5 minutes while
+  it lasts. `GET /health` answers `"status": "degraded"` with `network.state: "down"` and `downSince`.
+- Meanwhile the session page is kept and nothing is rebuilt (a page load would only fail, and before this
+  each failure counted towards launching a new Chrome); the live poller, the results refresher, the top
+  feed and the odds keeper wait; answers come from the cache where it has them. The site is checked
+  every 5 s - and once every 5 minutes a session rebuild tries the site itself, should the checks be wrong
+  on this server.
+- The moment a check works again: `[network] the site can be reached again after 2 min - catching up`. The
+  circuit lets the next call through, waits after failures end, proxies benched during the outage are back,
+  the background loops run at once (the live list first: matches that ended during the outage are found
+  from it, as inferred results), and a session page whose socket did not come back with the network is
+  rebuilt `WS_REOPEN_SEC` later.
+
+A server that reaches the site only through its proxies (direct connections blocked) never has a check
+that works, so it is never taken for down - `network.checksBelieved: false` in `/health`; likewise when a
+session page loads while the checks fail, they are not believed until one works. `network` in `/health` also
+shows the checks made, failed and the last outage (`lastOutage`: from, to, seconds).
 
 ## How to read /metrics
 

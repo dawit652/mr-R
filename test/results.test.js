@@ -272,7 +272,7 @@ test('a live match that leaves the live list is a result - the score it last sho
     assert.deepEqual(changes, [1], 'the book says a result was made');
     assert.deepEqual(b.read({ inferred: false }).results, [], 'readers that want only the sure ones can leave it out');
     const snap = b.snapshot({ enabled: true });
-    assert.deepEqual(snap.live, { tracked: 0, inferring: true, inferred: 1, confirmed: 0, wrong: 0, waiting: 1 });
+    assert.deepEqual(snap.live, { tracked: 0, inferring: true, inferred: 1, confirmed: 0, wrong: 0, waiting: 1, unannounced: 1 });
 });
 
 test('inferring waits for the time after kickoff, needs a score, and is off when asked', (t) => {
@@ -325,8 +325,27 @@ test('the socket\'s message confirms or corrects an inferred result, and the boo
     const { results } = b.read({ since: 2 });
     assert.deepEqual(results.map((r) => [r.id, r.inferred, r.score, r.period, r.corrections, r.scoreSeenAt]),
         [[1, false, '2:1', 'FT', 0, null], [2, false, '2:0', 'FT', 0, null]], 'both come again, now sure');
-    assert.deepEqual(b.snapshot({ enabled: true }).live, { tracked: 0, inferring: true, inferred: 2, confirmed: 2, wrong: 1, waiting: 0 });
+    assert.deepEqual(b.snapshot({ enabled: true }).live, { tracked: 0, inferring: true, inferred: 2, confirmed: 2, wrong: 1, waiting: 0, unannounced: 0 });
     assert.equal(b.takeSocket(updates([finished(1, '2:1', '2:1 (1H 1:0, 2H 1:1)')])), 0, 'the same message again changes nothing');
+});
+
+test('score changes in the live list that no socket message announced are counted - a deaf socket shows that way', (t) => {
+    const { b, tick } = book(t, inferring);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '0:0'), liveEvent(2, '1:1'), liveEvent(3, null)));
+    tick(60_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '1:1'), liveEvent(3, '0:0')));
+    assert.equal(b.unannounced, 1, "match 1's goal; match 3's first score is no change");
+    tick(60_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '2:1'), liveEvent(3, '0:0')));
+    assert.equal(b.unannounced, 2);
+    b.takeSocket(updates([{ AA: 2, AB: '2:1', AI: 2 }])); // any update at all: the socket is subscribed
+    assert.equal(b.unannounced, 0);
+    tick(10 * 60_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '2:0'), liveEvent(2, '2:1'), liveEvent(3, '0:0')));
+    assert.equal(b.unannounced, 0, 'not against a list read 10 minutes ago: the socket may have said it long since');
+    tick(60_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '2:0'), liveEvent(2, '2:1'), liveEvent(3, '0:1')));
+    assert.equal(b.snapshot({ enabled: true }).live.unannounced, 1);
 });
 
 test('live matches are saved with the results: one that ends while the proxy is down is found when it is back', (t) => {

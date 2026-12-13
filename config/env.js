@@ -255,6 +255,11 @@ export function loadConfig(env = process.env) {
         WS_BUFFER_BYTES: number('WS_BUFFER_MB', 20, { min: 0, above: true }) * 1024 * 1024,
         // A session page whose sockets got data before and then nothing for this long is rebuilt (0 = never)
         WS_STALE_MS: number('WS_STALE_SEC', 120, { min: 0 }) * 1000,
+        // A session page whose WebSocket closed and that has none open this long after is rebuilt then (0 = only WS_STALE_SEC)
+        WS_REOPEN_MS: number('WS_REOPEN_SEC', 20, { min: 0, max: 3600 }) * 1000,
+        // How often the site's API host is checked to be reachable (a TCP connection, no request): while it is not, background
+        // calls and session rebuilds wait, and all pick up again once it is (network.js; 0 = no checks)
+        NETWORK_CHECK_MS: number('NETWORK_CHECK_SEC', 30, { min: 0, max: 3600 }) * 1000,
         // Sports feed (feed.js): every match of FEED_SPORTS from now to FEED_DAYS ahead, one snapshot every FEED_REFRESH_SEC
         FEED_ENABLED: FEED_SPORTS.length > 0,
         FEED_SPORTS,

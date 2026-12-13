@@ -14,6 +14,7 @@ import { BlockBackoff, parseRetryAfter } from './session.js';
 import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js';
 import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
+import { NetworkWatch } from './network.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 import { ResultsBook, resultsSourceOf } from './results.js';
 import {
@@ -135,6 +136,17 @@ const results = new ResultsBook({
 const resultsOnDisk = results.load();
 const top = new TopFeed({ file: config.TOP_ENABLED ? config.TOP_FILE : null, oddsAgeScale: config.TOP_ODDS_AGE_SCALE, logger });
 const topOnDisk = top.load(); // served at once, marked stale until the first selection of this run
+// Whether the site can be reached at all (network.js): a TCP connection to the API's host, every NETWORK_CHECK_SEC.
+const apiAddress = new URL(TARGET_API_BASE);
+const network = new NetworkWatch({
+    host: apiAddress.hostname.replace(/^\[|\]$/g, ''), // an IPv6 address without its brackets
+    port: Number(apiAddress.port) || (apiAddress.protocol === 'https:' ? 443 : 80),
+    everyMs: config.NETWORK_CHECK_MS,
+    timeoutMs: Math.min(PROBE_TIMEOUT_MS, 5_000),
+});
+// While the checks say the site cannot be reached, one session rebuild this often tries the site itself all the same: its
+// success ends the wait, should the checks be wrong on this server.
+const NETWORK_TRIAL_MS = 5 * 60_000;
 
 // ---------------------------------------------------------------------------
 // State
@@ -225,6 +237,7 @@ function routeFor(entry) {
             wantNewBrowser: false,
             refreshes: 0,
             refreshFailures: 0,      // in a row
+            browserFailures: 0,      // ... of them, those Chrome may be the cause of: not the site's own HTTP 5xx answers
             nextRefreshAt: 0,        // backoff after failed warmups
             lastRefresh: null,
             cookies,                 // latest known cookies of this route
@@ -525,9 +538,9 @@ function warnIfApiBaseUnseen() {
 
 /**
  * Records what the page's own WebSockets receive, for GET /api/ws/messages - through a DevTools session of its
- * own, so nothing is injected into the page and nothing is sent on the sockets.
+ * own, so nothing is injected into the page and nothing is sent on the sockets. `onClosed` is called when one closes.
  */
-async function watchSockets(page, socketLog) {
+async function watchSockets(page, socketLog, onClosed = null) {
     const safely = (record) => (event) => {
         try {
             record(event);
@@ -544,7 +557,10 @@ async function watchSockets(page, socketLog) {
         const cdp = await page.createCDPSession();
         cdp.on('Network.webSocketCreated', safely(({ requestId, url }) => socketLog.opened(requestId, url)));
         cdp.on('Network.webSocketFrameReceived', safely(({ requestId, response }) => socketLog.received(requestId, response)));
-        cdp.on('Network.webSocketClosed', safely(({ requestId }) => socketLog.closed(requestId)));
+        cdp.on('Network.webSocketClosed', safely(({ requestId }) => {
+            socketLog.closed(requestId);
+            onClosed?.();
+        }));
         cdp.on('Network.webSocketHandshakeResponseReceived', safely(({ requestId, response }) => {
             if (response?.status !== 403 && response?.status !== 429) return;
             const headers = Object.entries(response.headers ?? {});
@@ -633,7 +649,7 @@ async function createSession(route, browser) {
         await page.setUserAgent(pool.userAgent);
         if (config.PAGE_VIEWPORT) await page.setViewport(config.PAGE_VIEWPORT);
         watchApiTraffic(page);
-        await watchSockets(page, session.socketLog); // before the page loads, so its sockets are seen from the start
+        await watchSockets(page, session.socketLog, () => socketClosed(session)); // before the page loads, so its sockets are seen from the start
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
         page.on('close', () => markSessionBroken(session, 'page closed'));
         const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
@@ -771,9 +787,11 @@ async function retireRoute(route, reason) {
  * Builds a new session for `route` (in a new browser if asked or needed) and swaps it in. One at a
  * time per route; concurrent callers share it. After a failure it backs off (2s, doubling to 2 min).
  * Automatic refreshes wait while the 403/429 gate is closed (a warmup is a whole page load for a site that is
- * refusing us, and the current page keeps serving meanwhile); `manual` (operator) ones do not.
+ * refusing us, and the current page keeps serving meanwhile); `manual` (operator) ones do not. Automatic ones wait too
+ * while the site cannot be reached (network.js) - all but a `trial` - and a warmup that fails while it cannot is the
+ * network's failure, not Chrome's or the route's: it is not counted, so no new browser is launched over it.
  */
-function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}) {
+function refreshRoute(route, reason, { newBrowser = false, manual = false, trial = false } = {}) {
     if (pool.shuttingDown) return Promise.reject(new HttpError(503, 'shutting down'));
     if (route.removed) return Promise.reject(new HttpError(503, `${route.label} is no longer in the proxy list`));
     if (route.refreshing) {
@@ -783,6 +801,10 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
     if (!manual) {
         const gate = backoff.check();
         if (!gate.open) return Promise.reject(new UpstreamPausedError(gate)); // no traffic to the site while it refuses us
+        if (network.down && !trial) { // network.onUp rebuilds what needs it the moment the site can be reached
+            return Promise.reject(new HttpError(503, `session for ${route.label} unavailable: the site cannot be reached (no connection to `
+                + `${network.host} since ${iso(network.downSince)}) - it is rebuilt as soon as it can be`, {}, retryAfter(5_000)));
+        }
         const waitMs = route.nextRefreshAt - Date.now();
         if (waitMs > 0) {
             return Promise.reject(Object.assign(new HttpError(503,
@@ -794,7 +816,7 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
     route.refreshing = (async () => {
         await orphanSweep;
         // A proxy route failing again and again points at the proxy, not the browser: only "direct" escalates.
-        const replace = newBrowser || route.wantNewBrowser || !pool.browser?.connected || (!route.proxy && route.refreshFailures >= 2);
+        const replace = newBrowser || route.wantNewBrowser || !pool.browser?.connected || (!route.proxy && route.browserFailures >= 2);
         route.wantNewBrowser = false;
         log(`[session] ${route.label}: refreshing (${reason})${replace ? ' in a new browser' : ''}`);
         try {
@@ -804,10 +826,14 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
             route.session = session;
             route.refreshes++;
             route.refreshFailures = 0;
+            route.browserFailures = 0;
             route.nextRefreshAt = 0;
             route.lastRefresh = { at: Date.now(), reason, ok: true };
+            network.sawTraffic('a session page loaded'); // the site can be reached, whatever the network checks say
             reportProxy(route, true);
             if (old && old !== session) retireSession(old);
+            // Sockets that closed while it loaded (a challenge's reload, the site's own trouble): the countdown starts now.
+            if (session.socketLog.sockets.size && !openSockets(session)) socketClosed(session);
             return session;
         } catch (err) {
             route.lastRefresh = { at: Date.now(), reason, ok: false, error: err.message };
@@ -815,8 +841,19 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
                 // The site refused the page: the 403/429 gate it closed decides when to try again, and neither Chrome nor
                 // the route is at fault - no failure count, so no browser replacement over it.
                 logWarn(`[session] ${route.label}: refresh refused: ${err.message}`);
+            } else if (network.believed && !(await network.check())) {
+                // No connection to the site at all: the network failed, not Chrome or the route - no failure count, so no new
+                // browser over it. The network watch says when the site can be reached again (network.onUp rebuilds then).
+                // Only where a check has worked before: on a server that reaches the site through its proxies alone, a failed
+                // check says nothing, and a proxy that fails its warmups must still be benched.
+                route.nextRefreshAt = Date.now() + 15_000;
+                logWarn(`[session] ${route.label}: refresh failed: ${err.message} - the site cannot be reached right now `
+                    + `(${network.lastError}): not counted against the browser; tried again once it can be`);
             } else {
                 route.refreshFailures++;
+                // The site's own error page (HTTP 5xx: it is down or overloaded) shows that Chrome works: waits grow, but no new
+                // browser is launched over it - in an outage of the site that would be one more Chrome every two minutes.
+                if (!/answered HTTP 5\d\d/.test(err.message)) route.browserFailures++;
                 const backoffMs = Math.min(2_000 * 2 ** (route.refreshFailures - 1), 120_000);
                 route.nextRefreshAt = Date.now() + backoffMs;
                 logError(`[session] ${route.label}: refresh failed: ${err.message} `
@@ -893,6 +930,36 @@ function socketsStale(route, session, now = Date.now()) {
     return route.usesSockets && now - Math.max(session.createdAt, socketLog.lastActivityAt) > staleMs;
 }
 
+/** How many of the page's WebSockets are open now. */
+const openSockets = (session) => [...session.socketLog.sockets.values()].filter((s) => !s.closedAt).length;
+
+// A page left without an open socket is rebuilt WS_REOPEN_SEC after one closed - but not twice within this, so that a site
+// whose page closes its sockets by design is not reloaded over and over (WS_STALE_SEC still watches it).
+const SOCKET_REBUILD_SPACING_MS = 2 * 60_000;
+
+/**
+ * A WebSocket of a session page closed. Pages may open another (SignalR's automatic reconnect: at once, then after 2, 10
+ * and 30 s - and then never again), and some open sockets only for a moment (the feed's): a page left with none open WS_REOPEN_SEC later is
+ * rebuilt then, not after WS_STALE_SEC of quiet, so that the messages the site sends meanwhile are missed for seconds
+ * rather than minutes. A socket that closes may be the first sign of the network going: that is checked at once.
+ */
+function socketClosed(session) {
+    const { route } = session;
+    if (session.retired || session !== route.session || pool.shuttingDown) return;
+    network.check().catch(() => {});
+    if (!config.WS_REOPEN_MS || session.reopenTimer) return;
+    session.reopenTimer = setTimeout(() => {
+        session.reopenTimer = null;
+        if (session.retired || session !== route.session || pool.shuttingDown || openSockets(session)) return;
+        if (network.down) return; // network.onUp looks at it once the site can be reached
+        if (Date.now() - (route.socketRebuildAt || 0) < SOCKET_REBUILD_SPACING_MS) return;
+        route.socketRebuildAt = Date.now();
+        logWarn(`[session] ${route.label}: session #${session.id}'s WebSocket closed, and it opened none in ${config.WS_REOPEN_MS / 1000}s - rebuilding it`);
+        refreshRoute(route, `its WebSocket closed and it had none open ${config.WS_REOPEN_MS / 1000}s later`).catch(() => {});
+    }, config.WS_REOPEN_MS);
+    session.reopenTimer.unref();
+}
+
 async function checkRoute(route) {
     const session = route.session;
     if (!hasLiveSession(route)) {
@@ -919,6 +986,7 @@ async function checkRoute(route) {
 async function watchdogTick() {
     // Nothing planned while the site refuses calls (the current page keeps serving); checks resume when the gate opens.
     if (!backoff.check().open) return;
+    if (network.down) return whileNetworkDown(); // likewise while it cannot be reached at all
     if (pool.browser?.connected) {
         try {
             await withTimeout(pool.browser.version(), PROBE_TIMEOUT_MS, 'browser not responding');
@@ -938,6 +1006,19 @@ async function watchdogTick() {
     }
 }
 
+/**
+ * The site cannot be reached: nothing is rebuilt (it would only fail) - but for one session rebuild every NETWORK_TRIAL_MS
+ * that tries the site itself, should the network checks be wrong on this server: its success ends the wait.
+ */
+function whileNetworkDown() {
+    const now = Date.now();
+    logEvery(5 * 60_000, 'network-down', logWarn, `[network] the site still cannot be reached: no connection to ${network.host} for `
+        + `${Math.round((now - network.downSince) / 60_000)} min (${network.lastError}) - background calls and session rebuilds wait for it`);
+    if (now - Math.max(network.downSince, network.lastTrialAt) < NETWORK_TRIAL_MS) return;
+    network.lastTrialAt = now;
+    refreshRoute(primaryRoute(), 'trying the site itself, although the network check says it cannot be reached', { trial: true }).catch(() => {});
+}
+
 function startWatchdog() {
     const tick = async () => {
         try {
@@ -946,6 +1027,65 @@ function startWatchdog() {
         if (!pool.shuttingDown) watchdogTimer = setTimeout(tick, WATCHDOG_INTERVAL_MS);
     };
     watchdogTimer = setTimeout(tick, WATCHDOG_INTERVAL_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Network (network.js): while the site cannot be reached, background calls and session rebuilds wait - the session page and
+// the cache keep serving what they have - and the moment it can, everything picks up at once (afterOutage)
+// ---------------------------------------------------------------------------
+
+// The background loops that read the site, as { name, order, wake(ms) } (startLivePoller, startResultsRefresher, ...): after an
+// outage they run in `order` - the live list first, which finds the matches that ended meanwhile.
+const loops = [];
+const duration = (ms) => (ms >= 90 * 60_000 ? `${(ms / 3_600_000).toFixed(1)} h` : ms >= 90_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)}s`);
+
+network.onDown = ({ since, error }) => {
+    lastLogged.set('network-down', Date.now()); // whileNetworkDown says it again 5 minutes from now
+    logError(`[network] the site cannot be reached: no connection to ${network.host} since ${iso(since)} (${error}) - background calls `
+        + 'and session rebuilds wait until it can be, and pick up again by themselves then');
+};
+
+network.onUp = ({ since, downMs, how, atStart }) => {
+    log(`[network] the site can be reached ${atStart ? 'now' : `again after ${duration(downMs)}`}${how === 'check' ? '' : ` (${how})`} - catching up`);
+    afterOutage(since);
+};
+
+/**
+ * The site can be reached again (or for the first time since the start): the failures of the outage say nothing about the
+ * site now. Waits after failed warmups end, the circuit lets the next call decide, proxies benched over the outage are
+ * back, sessions are rebuilt where the page lost its socket - looked at once the page had time to reopen it - and every
+ * background loop runs now instead of after its longest wait.
+ */
+function afterOutage(since) {
+    const upAt = Date.now();
+    if (breaker.state === 'open') breaker.openUntil = upAt;
+    breaker.opens = 0;
+    if (PROXY_MODE !== 'direct') {
+        const benched = proxyPool.entries.filter((e) => proxyPool.isBenched(e) && e.stats.benchedUntil - config.PROXY_BENCH_MS >= (since || upAt) - 60_000);
+        for (const entry of benched) proxyPool.unbench(entry.id);
+        if (benched.length) log(`[proxies] ${benched.length} benched during the outage: back in rotation`);
+    }
+    const graceMs = config.WS_REOPEN_MS || 20_000;
+    for (const route of wantedRoutes()) {
+        route.nextRefreshAt = 0;
+        route.refreshFailures = 0;
+        route.browserFailures = 0;
+        if (!hasLiveSession(route)) {
+            refreshRoute(route, 'the site can be reached again').catch(() => {});
+            continue;
+        }
+        const { session } = route;
+        if (!route.usesSockets && !session.socketLog.sockets.size) continue; // a page without sockets: nothing lost
+        if (!config.WS_REOPEN_MS && !config.WS_STALE_MS) continue; // no rebuilds over sockets (WS_REOPEN_SEC=0, WS_STALE_SEC=0)
+        setTimeout(() => {
+            if (session !== route.session || session.retired || pool.shuttingDown || network.down) return;
+            const open = openSockets(session);
+            if (open && session.socketLog.lastActivityAt >= upAt) return; // it reconnected by itself
+            refreshRoute(route, open ? 'its WebSocket brought nothing since the site can be reached again'
+                : 'its WebSocket did not come back with the network').catch(() => {});
+        }, graceMs).unref();
+    }
+    [...loops].sort((a, b) => a.order - b.order).forEach((loop, i) => loop.wake(1_000 + i * 1_500)); // one after another, as paced anyway
 }
 
 // ---------------------------------------------------------------------------
@@ -1648,7 +1788,7 @@ function sendEntry(res, entry, state) {
 /**
  * `degraded` only for trouble that lasts: the 10-minute pause after refusals in a row, the circuit opening again,
  * proxies all benched, a WebSocket feed gone quiet, no sports-feed snapshot for FEED_STALE_MIN, no top-feed selection
- * for TOP_STALE_MS. A single refusal (the
+ * for TOP_STALE_MS, the site out of reach (network.js). A single refusal (the
  * gate closed for a minute or three) or a first circuit opening is over by the caller's next read and answered from
  * cache meanwhile - reported as degraded, it raised outage alerts for minutes in which nothing was missing (mr-z1,
  * 10-11 Dec 2026).
@@ -1657,7 +1797,7 @@ function overallStatus() {
     const primary = primaryRoute();
     if (!hasLiveSession(primary)) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
     const degraded = backoff.check().paused || (breaker.state === 'open' && breaker.opens > 1) || proxyPool.snapshot().fallbackToDirect
-        || socketsStale(primary, primary.session) || feed.stale() || topOverdue();
+        || socketsStale(primary, primary.session) || feed.stale() || topOverdue() || network.down;
     return degraded ? 'degraded' : 'ready';
 }
 
@@ -1709,6 +1849,7 @@ app.get('/health', (req, res) => {
     res.json({
         status: overallStatus(),
         target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, thenPaths: config.TARGET_THEN_PATHS, apiBase: TARGET_API_BASE },
+        network: network.snapshot(), // whether the site can be reached at all (NETWORK_CHECK_SEC)
         browser: {
             connected: Boolean(pool.browser?.connected),
             pid: pool.browser?.process()?.pid ?? null,
@@ -1734,7 +1875,10 @@ app.get('/health', (req, res) => {
             cookieNames: primary.cookies.map((c) => c.name),
             observedApiCalls: pool.observed.size,
             apiBaseSeen: apiBaseSeen(),
-            websocket: s ? { ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now) } : null,
+            websocket: s ? {
+                ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now),
+                rebuildingIfNoneOpen: Boolean(s.reopenTimer), // one closed: rebuilt WS_REOPEN_SEC later unless one is open then
+            } : null,
         },
         feed: { ...feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }), pageSpeaksIt: s ? feedReady(s) : null },
         sports: { read: config.SPORTS ?? 'all', lists: MATCH_LISTS }, // SPORTS: the only sports in any answer, and the lists asked for
@@ -1820,6 +1964,7 @@ app.post('/health/proxies/:id/unbench', requireAdmin, (req, res) => {
         const route = routeFor(entry);
         route.nextRefreshAt = 0;
         route.refreshFailures = 0;
+        route.browserFailures = 0;
     }
     log(`[proxies] ${id} unbenched by operator`);
     res.json({ unbenched: count, ...proxyPool.snapshot() });
@@ -2282,7 +2427,7 @@ function startResultsRefresher() {
         refreshTimer.unref();
     };
     const tick = async () => {
-        if (!hasLiveSession(primaryRoute()) || !backoff.check().open) return schedule(REFRESH_WAIT_MS);
+        if (!hasLiveSession(primaryRoute()) || !backoff.check().open || network.down) return schedule(REFRESH_WAIT_MS);
         refresher.running = true;
         try {
             await refreshResults();
@@ -2293,13 +2438,23 @@ function startResultsRefresher() {
         }
         return schedule(Math.round(config.RESULTS_REFRESH_MS * (0.8 + Math.random() * 0.4)));
     };
+    loops.push({
+        name: 'results refresher',
+        order: 1,
+        wake: (ms) => {
+            if (refresher.running) return;
+            clearTimeout(refreshTimer);
+            schedule(ms);
+        },
+    });
     schedule(REFRESH_WAIT_MS);
 }
 
 // The live poller: the live list (every live match) every RESULTS_LIVE_SECONDS, so results.js knows which matches are live
 // and finds the ones that end while the session page's socket is not listening (a restart, a rebuilt session, a pause).
 // One POST a minute, through the same cache and pacing as every call. It never gives up: after a failure it waits longer
-// (up to 5 minutes) and goes on, and while the 403/429 gate is closed or no session page is up it only looks again.
+// (up to 2 minutes) and goes on; while the 403/429 gate is closed, the site cannot be reached or no session page is up, it
+// only looks again - and it runs at once when the site can be reached again after an outage (afterOutage).
 const livePoll = { runs: 0, running: false, lastRunAt: 0, lastOkAt: 0, failuresInARow: 0, lastError: null, nextAt: 0 };
 let liveTimer = null;
 
@@ -2319,7 +2474,7 @@ function startLivePoller() {
         liveTimer.unref();
     };
     const tick = async () => {
-        if (!hasLiveSession(primaryRoute()) || !backoff.check().open) return schedule(REFRESH_WAIT_MS);
+        if (!hasLiveSession(primaryRoute()) || !backoff.check().open || network.down) return schedule(REFRESH_WAIT_MS);
         livePoll.running = true;
         livePoll.runs++;
         livePoll.lastRunAt = Date.now();
@@ -2328,6 +2483,7 @@ function startLivePoller() {
             livePoll.failuresInARow = 0;
             livePoll.lastError = null;
             livePoll.lastOkAt = livePoll.lastRunAt;
+            socketStillAnnounces();
             // Matches are live but the session page's socket announces nothing: its subscription may have died. The results
             // then come from the live list alone (inferred) - worth saying, since the session itself looks healthy.
             const quietMs = Date.now() - (results.lastUpdateAt || startedAt);
@@ -2342,10 +2498,45 @@ function startLivePoller() {
         } finally {
             livePoll.running = false;
         }
-        const wait = Math.min(config.RESULTS_LIVE_MS * 2 ** Math.min(livePoll.failuresInARow, 6), Math.max(config.RESULTS_LIVE_MS, 5 * 60_000));
+        const wait = Math.min(config.RESULTS_LIVE_MS * 2 ** Math.min(livePoll.failuresInARow, 6), Math.max(config.RESULTS_LIVE_MS, 2 * 60_000));
         return schedule(Math.round(wait * (0.85 + Math.random() * 0.3)));
     };
+    loops.push({
+        name: 'live poller',
+        order: 0,
+        wake: (ms) => {
+            if (livePoll.running) return;
+            livePoll.failuresInARow = 0; // the outage's failures: the next wait is the usual one again
+            clearTimeout(liveTimer);
+            schedule(ms);
+        },
+    });
     schedule(REFRESH_WAIT_MS);
+}
+
+// Score changes the live list shows while the session page's socket announces nothing at all for two of its reads: the socket
+// is up (WS_STALE_SEC sees data on it) but its subscription is gone - the site may have dropped it when the socket reconnected.
+// A fresh page subscribes again - at most every SILENT_SOCKET_REBUILD_MS, and twice as long after each rebuild that did not
+// help (up to an hour): a page that never gets live updates (TARGET_THEN_PATHS without /sport/live) is not reloaded for ever.
+const SILENT_SOCKET_CHANGES = 3;
+const SILENT_SOCKET_REBUILD_MS = 15 * 60_000;
+
+/** After a live list was read: rebuilds the session page when its socket announced none of the score changes the list showed. */
+function socketStillAnnounces() {
+    const route = primaryRoute();
+    if (!hasLiveSession(route)) return;
+    if (route.silentRebuilds && results.lastUpdateAt > route.silentRebuildAt) route.silentRebuilds = 0; // the last one helped
+    if (results.unannounced < SILENT_SOCKET_CHANGES) return;
+    const now = Date.now();
+    const quietMs = now - Math.max(results.lastUpdateAt, route.session.createdAt);
+    const spacingMs = Math.min(SILENT_SOCKET_REBUILD_MS * 2 ** (route.silentRebuilds || 0), 60 * 60_000);
+    if (quietMs < 2 * config.RESULTS_LIVE_MS || now - (route.silentRebuildAt || 0) < spacingMs) return;
+    route.silentRebuildAt = now;
+    route.silentRebuilds = (route.silentRebuilds || 0) + 1;
+    logWarn(`[results] the live list showed ${results.unannounced} score changes that the session page's socket did not announce (nothing from it `
+        + `for ${duration(quietMs)}) - rebuilding the session page, so that it subscribes again${route.silentRebuilds > 1
+            ? ` (${route.silentRebuilds} times in a row: if it never helps, the page may not be one that gets live updates - TARGET_THEN_PATHS)` : ''}`);
+    refreshRoute(route, `its socket announced none of ${results.unannounced} score changes`).catch(() => {});
 }
 
 // Results are saved soon after one is made or changed (2 s later, once for several), not only every RESULTS_SAVE_MS: a match
@@ -2649,7 +2840,7 @@ function startTopRefresher() {
         topTimer.unref();
     };
     const tick = async () => {
-        if (!hasLiveSession(primaryRoute()) || !backoff.check().open) return schedule(TOP_WAIT_MS);
+        if (!hasLiveSession(primaryRoute()) || !backoff.check().open || network.down) return schedule(TOP_WAIT_MS);
         topRun.running = true;
         let ok = false;
         try {
@@ -2676,6 +2867,16 @@ function startTopRefresher() {
         topRun.failuresInARow = ok ? 0 : topRun.failuresInARow + 1;
         return schedule(ok ? jittered(config.TOP_REFRESH_MS) : Math.min(config.TOP_REFRESH_MS, TOP_RETRY_MS * 2 ** (topRun.failuresInARow - 1)));
     };
+    loops.push({
+        name: 'top refresher',
+        order: 2,
+        wake: (ms) => {
+            if (topRun.running) return;
+            topRun.failuresInARow = 0;
+            clearTimeout(topTimer);
+            schedule(ms);
+        },
+    });
     schedule(TOP_WAIT_MS);
 }
 
@@ -2724,6 +2925,7 @@ function startTopOdds() {
     };
     const tick = async () => {
         if (!hasLiveSession(primaryRoute())) return schedule(TOP_WAIT_MS, 'a session page');
+        if (network.down) return schedule(TOP_WAIT_MS, 'the network');
         const gate = backoff.check();
         if (!gate.open) return schedule(Math.max(TOP_WAIT_MS, Math.min(gate.retryInMs, 60_000)), 'the 403/429 backoff');
         if (breaker.state === 'open' && Date.now() < breaker.openUntil) return schedule(Math.max(TOP_WAIT_MS, breaker.openUntil - Date.now()), 'the circuit');
@@ -2752,6 +2954,16 @@ function startTopOdds() {
             topOdds.running = false;
         }
     };
+    loops.push({
+        name: 'odds keeper',
+        order: 3,
+        wake: (ms) => {
+            if (topOdds.running) return;
+            topOdds.failuresInARow = 0;
+            clearTimeout(topOddsTimer);
+            schedule(ms, topOdds.waiting);
+        },
+    });
     schedule(TOP_WAIT_MS, 'a session page');
 }
 
@@ -2928,6 +3140,14 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[pacing] ${jitterLo}-${jitterHi}ms jitter and at least ${config.REQUEST_MIN_INTERVAL_MS}ms between upstream calls; `
         + `403/429 backoff ${config.BLOCK_BACKOFF_STEPS_MS.map((ms) => `${ms / 1000}s`).join(' -> ')} -> pause ${config.BLOCK_PAUSE_MS / 60_000} min`);
     if (cookiesOnDisk) log(`[cookies] read ${relative(cookiesOnDisk.file)} (${cookiesOnDisk.routes.join(', ') || 'empty'})`);
+    log(config.NETWORK_CHECK_MS
+        ? `[network] ${network.host}:${network.port} checked every ${seconds(config.NETWORK_CHECK_MS)} (NETWORK_CHECK_SEC): while the site cannot be reached, `
+            + 'background calls and session rebuilds wait, and everything picks up again the moment it can be'
+        : '[network] NETWORK_CHECK_SEC=0: no network check - after an outage, sessions and background calls come back on their own retries only');
+    if (config.WS_REOPEN_MS) {
+        log(`[session] a session page whose WebSocket closed and that has none open ${seconds(config.WS_REOPEN_MS)} later is rebuilt then (WS_REOPEN_SEC)`
+            + `${config.WS_STALE_MS ? `, one whose sockets bring nothing for ${seconds(config.WS_STALE_MS)} too (WS_STALE_SEC)` : ''}`);
+    }
     if (config.FEED_ENABLED) {
         log(`[feed] every match of sport${config.FEED_SPORTS.length > 1 ? 's' : ''} ${config.FEED_SPORTS.join(', ')} for the next `
             + `${config.FEED_DAYS} days (markets ${config.FEED_MARKETS.join(', ')}), a new snapshot every ${config.FEED_REFRESH_MS / 1000}s, `
@@ -2971,6 +3191,7 @@ server = app.listen(PORT, HOST, async (err) => {
                 + `each match again after ${[2, 5, 15, 30, 60].map((min) => min * config.TOP_ODDS_AGE_SCALE).join('/')} min (an hour / 6 hours / a day / 3 days / later before kickoff)`
             : `[top] without odds (${config.ODDS_ENABLED ? 'TOP_ODDS_CALLS_PER_MIN=0' : 'ODDS_ENABLED=off'})`);
     }
+    network.start();
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;
     const first = primaryRoute();
@@ -3006,6 +3227,7 @@ async function shutdown(reason, code = 0) {
     if (pool.shuttingDown) return;
     pool.shuttingDown = true;
     log(`[${reason}] shutting down`);
+    network.stop();
     clearTimeout(watchdogTimer);
     clearTimeout(feedTimer);
     clearTimeout(refreshTimer);
