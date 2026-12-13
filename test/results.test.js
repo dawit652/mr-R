@@ -64,7 +64,7 @@ test('a finished match becomes a result with the names its match list gave', (t)
         homeId: 3875, home: 'Foggia', awayId: 300773, away: 'Team Altamura', kickoff: new Date(KICKOFF).toISOString(),
         score: '3:3', detail: '3:3 (1H 2:2, 2H 1:1, PEN 0:0)', periods: { '1H': '2:2', '2H': '1:1', PEN: '0:0' }, period: 'FT',
         finishedAt: new Date(KICKOFF + 2 * 3_600_000).toISOString(), corrections: 0, messages: 1, seq: 1,
-        updatedAt: new Date(KICKOFF + 2 * 3_600_000).toISOString(),
+        updatedAt: new Date(KICKOFF + 2 * 3_600_000).toISOString(), inferred: false, scoreSeenAt: null,
     }]);
 });
 
@@ -150,7 +150,7 @@ test('the file keeps results across restarts; a missing or broken one means none
     assert.equal(b.save(), false, 'saved already');
 
     const { b: again } = book(t, { file, logger });
-    assert.deepEqual(again.load(), { file, results: 1 });
+    assert.deepEqual(again.load(), { file, results: 1, live: 1 }); // Klagenfurt's (volleyball) match is still live
     assert.deepEqual(again.read().results, b.read().results);
     again.takeSocket(updates([finished(31823207, '3:0', '3:0')]));
     assert.equal(again.read({ since: 1 }).results[0].seq, 2, 'numbering goes on from the file');
@@ -192,7 +192,7 @@ test('a file written before team ids and countries still loads, and its results 
     };
     fs.writeFileSync(file, JSON.stringify({ savedAt: old.updatedAt, seq: 4, results: [old] }));
     const { b } = book(t, { file });
-    assert.deepEqual(b.load(), { file, results: 1 });
+    assert.deepEqual(b.load(), { file, results: 1, live: 0 });
     const [r] = b.read({ names: { countries: new Map([[97117, 'Italy']]), teams: new Map([[3875, 'Calcio Foggia 1920']]) } }).results;
     assert.deepEqual([r.id, r.country, r.homeId, r.home, r.awayId, r.away, r.score, r.seq], [31878897, 'Italy', null, 'Foggia', null, 'Team Altamura', '1:0', 4]);
 });
@@ -224,7 +224,7 @@ test('SPORTS: results of the sports read only - another sport\'s match, once a l
     all.takeSocket(updates([finished(31823207, '3:0', '3:0')]));
     all.save({ force: true });
     const { b: footballOnly } = book(t, { sports: [6046], file });
-    assert.deepEqual(footballOnly.load(), { file, results: 2 });
+    assert.deepEqual(footballOnly.load(), { file, results: 2, live: 0 });
     assert.deepEqual(footballOnly.read().results.map((r) => r.id).sort(), [31447631, 31878897]);
 });
 
@@ -236,4 +236,158 @@ test('the snapshot for /health', (t) => {
     const s = b.snapshot({ enabled: true });
     assert.deepEqual([s.enabled, s.results, s.corrected, s.lastSeq, s.knownEvents, s.keepHours, s.errors], [true, 1, 1, 2, 2, 48, 0]);
     assert.ok(s.lastUpdateAt && s.lastResultAt && s.lastListAt);
+});
+
+// -- the live list, tracked: what ended while no socket message came --------------------------------------------------
+
+const liveEvent = (id, score, extra = {}) => ({
+    AA: id, AB: 6046, AC: 1913, AD: 97117, AE: 2, AF: 3875, AG: 300773, AI: KICKOFF, AO: score, AQ: 'Foggia', AR: 'Team Altamura', AT: 'Serie C', ...extra,
+});
+const liveOf = (...events) => ({ Status: 1, Data: events });
+const inferring = { inferAfterMs: 80 * 60_000, confirmMs: 30_000 };
+
+test('a live match that leaves the live list is a result - the score it last showed, marked inferred - once two lists agree', (t) => {
+    const { b, tick } = book(t, inferring);
+    const changes = [];
+    b.onChange = () => changes.push(b.results.size);
+    b.takeApi('/pc/AD017/1', sportNames);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(31878897, '1:0')));
+    tick(60_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(31878897, '2:1')));
+    assert.equal(b.snapshot({ enabled: true }).live.tracked, 1);
+    tick(60_000);
+    b.takeApi('/lc/AD009', liveOf());
+    assert.deepEqual(b.read().results, [], 'gone from one list: it may be a hiccup');
+    tick(10_000);
+    b.takeApi('/lc/AD009', liveOf());
+    assert.deepEqual(b.read().results, [], 'and from a second, but only 10 s later');
+    tick(25_000);
+    b.takeApi('/lc/AD009', liveOf());
+    const { results } = b.read();
+    assert.equal(results.length, 1);
+    const [r] = results;
+    assert.deepEqual([r.id, r.home, r.away, r.sport, r.league, r.score, r.period, r.inferred, r.messages],
+        [31878897, 'Foggia', 'Team Altamura', 'Football', 'Serie C', '2:1', null, true, 0]);
+    assert.equal(r.scoreSeenAt, new Date(KICKOFF + 2 * 3_600_000 + 60_000).toISOString(), 'when its score was last seen');
+    assert.deepEqual(changes, [1], 'the book says a result was made');
+    assert.deepEqual(b.read({ inferred: false }).results, [], 'readers that want only the sure ones can leave it out');
+    const snap = b.snapshot({ enabled: true });
+    assert.deepEqual(snap.live, { tracked: 0, inferring: true, inferred: 1, confirmed: 0, wrong: 0, waiting: 1 });
+});
+
+test('inferring waits for the time after kickoff, needs a score, and is off when asked', (t) => {
+    const { b, tick } = book(t, inferring);
+    const now = KICKOFF + 2 * 3_600_000;
+    const soon = now - 30 * 60_000; // kicked off 30 minutes ago
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '0:0', { AI: soon }), liveEvent(2, null), liveEvent(3, '1:1')));
+    for (let i = 0; i < 3; i++) {
+        tick(40_000);
+        b.takeApi('/lc/AD009', liveOf());
+    }
+    assert.deepEqual(b.read().results.map((r) => r.id), [3], 'match 1 kicked off too recently, match 2 showed no score: nothing to keep');
+    tick(50 * 60_000); // now 80 minutes after match 1's kickoff
+    b.takeApi('/lc/AD009', liveOf());
+    assert.deepEqual(b.read().results.map((r) => r.id).sort(), [1, 3]);
+    assert.equal(b.live.has(2), true, 'it stays tracked until it is forgotten');
+
+    const off = book(t, { inferAfterMs: null }).b;
+    off.takeApi('/lc/AD009', liveOf(liveEvent(7, '1:0')));
+    off.takeApi('/lc/AD009', liveOf());
+    assert.equal(off.live.size, 1);
+    assert.deepEqual(off.read().results, [], 'off: a match that leaves the list is never taken for finished');
+});
+
+test('a match that comes back to the live list is not finished; one the socket announced needs no guess', (t) => {
+    const { b, tick } = book(t, inferring);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '0:0')));
+    tick(40_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(2, '0:0')));       // 1 missing
+    b.takeSocket(updates([finished(2, '0:0', '0:0')]));          // the socket says 2 ended
+    tick(40_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '2:0')));        // 1 is back (a hiccup), and 2 is gone
+    tick(40_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '2:0')));
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.inferred]), [[2, false]]);
+    assert.equal(b.live.get(1).missingSince, null);
+    assert.equal(b.snapshot({ enabled: true }).live.inferred, 0);
+});
+
+test('the socket\'s message confirms or corrects an inferred result, and the book counts which', (t) => {
+    const { b, tick } = book(t, inferring);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '2:1'), liveEvent(2, '1:0')));
+    for (let i = 0; i < 2; i++) {
+        tick(40_000);
+        b.takeApi('/lc/AD009', liveOf());
+    }
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.inferred, r.score, r.seq]), [[1, true, '2:1', 1], [2, true, '1:0', 2]]);
+    assert.equal(b.takeSocket(updates([finished(1, '2:1', '2:1 (1H 1:0, 2H 1:1)')])), 1);
+    assert.equal(b.takeSocket(updates([finished(2, '2:0', '2:0 (1H 1:0, 2H 1:0)')])), 1, 'a goal in the last minutes: the guess was wrong');
+    const { results } = b.read({ since: 2 });
+    assert.deepEqual(results.map((r) => [r.id, r.inferred, r.score, r.period, r.corrections, r.scoreSeenAt]),
+        [[1, false, '2:1', 'FT', 0, null], [2, false, '2:0', 'FT', 0, null]], 'both come again, now sure');
+    assert.deepEqual(b.snapshot({ enabled: true }).live, { tracked: 0, inferring: true, inferred: 2, confirmed: 2, wrong: 1, waiting: 0 });
+    assert.equal(b.takeSocket(updates([finished(1, '2:1', '2:1 (1H 1:0, 2H 1:1)')])), 0, 'the same message again changes nothing');
+});
+
+test('live matches are saved with the results: one that ends while the proxy is down is found when it is back', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-r-results-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'results.json');
+    const { b } = book(t, { ...inferring, file });
+    b.takeApi('/lc/AD009', liveOf(liveEvent(31878897, '1:1'), liveEvent(31823207, '0:0', { AB: 154830 })));
+    assert.equal(b.save(), true);
+
+    const { b: back, tick } = book(t, { ...inferring, file, sports: [6046] });
+    assert.deepEqual(back.load(), { file, results: 0, live: 1 }); // the volleyball match was saved by a run that read every sport
+    back.takeApi('/lc/AD009', liveOf());
+    tick(40_000);
+    back.takeApi('/lc/AD009', liveOf());
+    const { results } = back.read();
+    assert.deepEqual(results.map((r) => [r.id, r.home, r.score, r.inferred]), [[31878897, 'Foggia', '1:1', true]],
+        'named from what was saved, though no list has been read since; the other sport has none');
+});
+
+test('the file is kept as a copy before each save, and a broken file falls back on it', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-r-results-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'results.json');
+    const warnings = [];
+    const logger = { info() {}, warn: (m) => warnings.push(m) };
+    const { b } = book(t, { file, logger });
+    b.takeApi('/lc/AD009', liveList);
+    b.takeSocket(updates([finished(31878897, '3:3', '3:3')]));
+    b.save();
+    assert.equal(fs.existsSync(`${file}.bak`), false, 'nothing to copy the first time');
+    b.takeSocket(updates([finished(31823207, '3:0', '3:0')]));
+    b.save();
+    assert.equal(JSON.parse(fs.readFileSync(`${file}.bak`, 'utf8')).results.length, 1, 'the copy is the save before');
+    assert.equal(fs.readdirSync(dir).filter((f) => f.endsWith('.tmp')).length, 0);
+
+    fs.writeFileSync(file, '{"results": [{"id": 1, "seq"'); // cut off, as a crash could leave it without the rename
+    const { b: again } = book(t, { file, logger });
+    assert.deepEqual(again.load(), { file: `${file}.bak`, results: 1, live: 1 }); // and Klagenfurt's match, still live
+    assert.deepEqual(again.read().results.map((r) => r.id), [31878897]);
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0], /ignoring .*results\.json/);
+    assert.match(warnings[1], /read the copy before it instead/);
+
+    fs.rmSync(file); // a crash between the two renames: no file, only the copy
+    const { b: third } = book(t, { file, logger });
+    assert.equal(third.load()?.file, `${file}.bak`);
+    fs.rmSync(`${file}.bak`);
+    assert.equal(book(t, { file, logger }).b.load(), null, 'neither: no results yet');
+});
+
+test('reads do not scan every event each time: pruning waits 30 s', (t) => {
+    const { b, tick } = book(t);
+    b.takeApi('/lc/AD009', liveList);
+    assert.equal(b.events.size, 2);
+    b.read();
+    b.events.set(1, { id: 1, kickoffMs: KICKOFF - 100 * 3_600_000, seenAt: 0 }); // long past keepMs
+    tick(5_000);
+    b.read();
+    assert.equal(b.events.has(1), true, 'not pruned again within 30 s');
+    tick(30_000);
+    b.read();
+    assert.equal(b.events.has(1), false);
 });

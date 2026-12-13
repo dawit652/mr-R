@@ -128,7 +128,10 @@ const cookieStore = new CookieStore({
 });
 const cookiesOnDisk = cookieStore.load();
 const feed = new FeedState({ refreshMs: config.FEED_REFRESH_MS, timeoutMs: config.FEED_TIMEOUT_MS, staleMs: config.FEED_STALE_MS });
-const results = new ResultsBook({ keepMs: config.RESULTS_KEEP_MS, file: config.RESULTS_ENABLED ? config.RESULTS_FILE : null, sports: config.SPORTS, logger });
+const results = new ResultsBook({
+    keepMs: config.RESULTS_KEEP_MS, file: config.RESULTS_ENABLED ? config.RESULTS_FILE : null, sports: config.SPORTS, logger,
+    inferAfterMs: config.RESULTS_INFER_MS, confirmMs: Math.min(30_000, (config.RESULTS_LIVE_MS || 60_000) / 2), // two lists this far apart
+});
 const resultsOnDisk = results.load();
 const top = new TopFeed({ file: config.TOP_ENABLED ? config.TOP_FILE : null, oddsAgeScale: config.TOP_ODDS_AGE_SCALE, logger });
 const topOnDisk = top.load(); // served at once, marked stale until the first selection of this run
@@ -1737,6 +1740,11 @@ app.get('/health', (req, res) => {
         sports: { read: config.SPORTS ?? 'all', lists: MATCH_LISTS }, // SPORTS: the only sports in any answer, and the lists asked for
         results: {
             ...results.snapshot({ enabled: config.RESULTS_ENABLED }),
+            poller: config.RESULTS_ENABLED && config.RESULTS_LIVE_MS ? {
+                everySec: config.RESULTS_LIVE_MS / 1000, runs: livePoll.runs, running: livePoll.running, failuresInARow: livePoll.failuresInARow,
+                lastRunAt: iso(livePoll.lastRunAt), lastOkAt: iso(livePoll.lastOkAt), nextAt: iso(livePoll.nextAt),
+                lastError: livePoll.lastError && { ...livePoll.lastError, at: iso(livePoll.lastError.at) },
+            } : null,
             refresher: config.RESULTS_ENABLED && config.RESULTS_REFRESH_MS ? {
                 everyMin: config.RESULTS_REFRESH_MS / 60_000, runs: refresher.runs, running: refresher.running, lists: refresher.lists,
                 lastRunAt: iso(refresher.lastRunAt), lastOkAt: iso(refresher.lastOkAt), nextAt: iso(refresher.nextAt),
@@ -2016,17 +2024,20 @@ app.get('/api/ws/messages', async (req, res) => {
 // first: { next, reset, more, results }. Pass `next` back as `since` for what changed since; a result comes again when
 // it gets names it was missing or the site corrects its score. Country, league and team names as the site shows them,
 // from the name lists the results refresher (or /api/matches, /api/leagues) last read. Only the sports read (SPORTS).
+// A result is `inferred` when no message announced it: the live list lost the match - its score is the last one seen
+// (`scoreSeenAt`), and the socket's message, if it comes, replaces it. &inferred=0 leaves those out.
 // Reads what was collected - no upstream call.
 app.get('/api/results', (req, res) => {
     const since = intParam(req.query.since, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
     const limit = intParam(req.query.limit, { min: 1, max: 5000, fallback: 500 });
     const sportId = intParam(req.query.sport, { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null });
-    if ([since, limit, sportId].some(Number.isNaN)) {
-        return res.status(400).json({ error: 'since must be a whole number (next of the previous answer), sport a sport id (football: 6046), limit 1-5000' });
+    const inferred = req.query.inferred === undefined || req.query.inferred === '' ? true : flagParam(req.query.inferred);
+    if ([since, limit, sportId].some(Number.isNaN) || inferred === null) {
+        return res.status(400).json({ error: 'since must be a whole number (next of the previous answer), sport a sport id (football: 6046), limit 1-5000, inferred 1 or 0' });
     }
     if (sportNotRead(res, sportId)) return;
     if (!config.RESULTS_ENABLED) return res.status(404).json({ error: 'results are off (RESULTS_ENABLED=off)' });
-    const page = results.read({ since, limit, sportId, names: latestNames });
+    const page = results.read({ since, limit, sportId, inferred, names: latestNames });
     res.json({ ...page, lastUpdateAt: iso(results.lastUpdateAt) });
 });
 
@@ -2232,8 +2243,9 @@ async function refreshResults() {
     const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     const sources = [
         ...MATCH_LISTS.map((path) => ({ path, read: cachedApi(resolveApiUrl(path), { deadline }) })),
-        // POSTed as the site's live page asks for it, and maybe answered encrypted: fetchApi decrypts it.
-        { path: LIVE_LIST_PATH, read: postToSite(LIVE_LIST_PATH, {}, { deadline }) },
+        // POSTed as the site's live page asks for it, and maybe answered encrypted: fetchApi decrypts it. Left to the live
+        // poller (startLivePoller) while that runs.
+        ...(config.RESULTS_LIVE_MS ? [] : [{ path: LIVE_LIST_PATH, read: postToSite(LIVE_LIST_PATH, {}, { deadline }) }]),
     ];
     const names = siteNames(deadline).catch(() => null);
     const answers = await Promise.allSettled(sources.map((source) => source.read));
@@ -2283,6 +2295,70 @@ function startResultsRefresher() {
     };
     schedule(REFRESH_WAIT_MS);
 }
+
+// The live poller: the live list (every live match) every RESULTS_LIVE_SECONDS, so results.js knows which matches are live
+// and finds the ones that end while the session page's socket is not listening (a restart, a rebuilt session, a pause).
+// One POST a minute, through the same cache and pacing as every call. It never gives up: after a failure it waits longer
+// (up to 5 minutes) and goes on, and while the 403/429 gate is closed or no session page is up it only looks again.
+const livePoll = { runs: 0, running: false, lastRunAt: 0, lastOkAt: 0, failuresInARow: 0, lastError: null, nextAt: 0 };
+let liveTimer = null;
+
+async function pollLive() {
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+    const { entry, state } = await postToSite(LIVE_LIST_PATH, {}, { deadline });
+    if (state === 'STALE') throw new Error('only an old copy of the live list (the site is not answering)'); // would make matches look live
+    if (!results.takeApi(LIVE_LIST_PATH, entryJson(entry))) throw new Error('the site answered no match list');
+}
+
+function startLivePoller() {
+    if (!config.RESULTS_ENABLED || !config.RESULTS_LIVE_MS) return;
+    const schedule = (ms) => {
+        if (pool.shuttingDown) return;
+        livePoll.nextAt = Date.now() + ms;
+        liveTimer = setTimeout(tick, ms);
+        liveTimer.unref();
+    };
+    const tick = async () => {
+        if (!hasLiveSession(primaryRoute()) || !backoff.check().open) return schedule(REFRESH_WAIT_MS);
+        livePoll.running = true;
+        livePoll.runs++;
+        livePoll.lastRunAt = Date.now();
+        try {
+            await pollLive();
+            livePoll.failuresInARow = 0;
+            livePoll.lastError = null;
+            livePoll.lastOkAt = livePoll.lastRunAt;
+            // Matches are live but the session page's socket announces nothing: its subscription may have died. The results
+            // then come from the live list alone (inferred) - worth saying, since the session itself looks healthy.
+            const quietMs = Date.now() - (results.lastUpdateAt || startedAt);
+            if (results.live.size >= 3 && quietMs > 10 * 60_000) {
+                logEvery(30 * 60_000, 'results-quiet', logWarn, `[results] the session page's socket announced no live update for ${Math.round(quietMs / 60_000)} min `
+                    + `while ${results.live.size} matches are live: finished matches are found from the live list only (inferred) until it does`);
+            }
+        } catch (err) {
+            livePoll.failuresInARow++;
+            livePoll.lastError = { at: Date.now(), message: err.message };
+            logEvery(10 * 60_000, 'results-live', logWarn, `[results] live list not read (${livePoll.failuresInARow} in a row, trying again later): ${err.message}`);
+        } finally {
+            livePoll.running = false;
+        }
+        const wait = Math.min(config.RESULTS_LIVE_MS * 2 ** Math.min(livePoll.failuresInARow, 6), Math.max(config.RESULTS_LIVE_MS, 5 * 60_000));
+        return schedule(Math.round(wait * (0.85 + Math.random() * 0.3)));
+    };
+    schedule(REFRESH_WAIT_MS);
+}
+
+// Results are saved soon after one is made or changed (2 s later, once for several), not only every RESULTS_SAVE_MS: a match
+// that ends is announced once, and a crash must not lose it.
+let resultsSoonTimer = null;
+results.onChange = () => {
+    if (resultsSoonTimer || pool.shuttingDown) return;
+    resultsSoonTimer = setTimeout(() => {
+        resultsSoonTimer = null;
+        saveResults();
+    }, 2_000);
+    resultsSoonTimer.unref();
+};
 
 // ---------------------------------------------------------------------------
 // Odds (odds.js): what the site's own pages ask for, its POSTs encrypted the way it encrypts them
@@ -2869,7 +2945,16 @@ server = app.listen(PORT, HOST, async (err) => {
     }
     if (config.RESULTS_ENABLED) {
         log(`[results] finished matches from the session page's socket, kept ${config.RESULTS_KEEP_MS / 3_600_000}h in `
-            + `${relative(config.RESULTS_FILE)}${resultsOnDisk ? ` (${resultsOnDisk.results} read back)` : ''}: GET /api/results?since=0`);
+            + `${relative(config.RESULTS_FILE)}${resultsOnDisk ? ` (${resultsOnDisk.results} read back, ${resultsOnDisk.live} live matches tracked${
+                resultsOnDisk.file === config.RESULTS_FILE ? '' : `, from ${relative(resultsOnDisk.file)}`})` : ''}: GET /api/results?since=0`);
+        if (config.RESULTS_LIVE_MS) {
+            log(`[results] the live list is read every ${config.RESULTS_LIVE_MS / 1000} s (RESULTS_LIVE_SECONDS)${config.RESULTS_INFER_MS === null
+                ? ' to track the live matches; a match that leaves it is not taken for finished (RESULTS_INFER_MINUTES=off)'
+                : `: a live match that leaves it, ${config.RESULTS_INFER_MS / 60_000} min or more after its kickoff, is a result marked inferred `
+                    + '(RESULTS_INFER_MINUTES), which the socket\'s message replaces if it comes'}`);
+        } else {
+            logWarn('[results] RESULTS_LIVE_SECONDS=0: the live list is read only every RESULTS_REFRESH_MINUTES, so matches that end while the socket is down are found late');
+        }
         log(config.RESULTS_REFRESH_MS
             ? `[results] the site's match and name lists are read every ${config.RESULTS_REFRESH_MS / 60_000} min (RESULTS_REFRESH_MINUTES), so that results get their names`
             : '[results] RESULTS_REFRESH_MINUTES=0: results get the names of the lists the session pages and /api/matches load, only');
@@ -2894,6 +2979,7 @@ server = app.listen(PORT, HOST, async (err) => {
     startWatchdog();
     startFeed();
     startResultsRefresher();
+    startLivePoller();
     startTopRefresher();
     startTopOdds();
     cookieTimer = setInterval(() => saveCookies('periodic save').catch(() => {}), config.COOKIE_SAVE_INTERVAL_MS);
@@ -2923,6 +3009,8 @@ async function shutdown(reason, code = 0) {
     clearTimeout(watchdogTimer);
     clearTimeout(feedTimer);
     clearTimeout(refreshTimer);
+    clearTimeout(liveTimer);
+    clearTimeout(resultsSoonTimer);
     clearTimeout(topTimer);
     clearTimeout(topOddsTimer);
     clearInterval(cookieTimer);

@@ -241,6 +241,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         meribetsFootball: true, // false: football's pre-match list answers Status 0, as the site might while it offers no football
         meribetsPopular: [],   // what POST /pc/AD032 lists: the site's popular leagues ({ AC league, AD sequence, ... })
         meribetsExtra: { matches: [], sports: {} }, // more pre-match matches, and their sports' names (setMeribetsExtra)
+        meribetsLive: null,    // the live list as the site sends it (setMeribetsLive); null: the mock's own two live matches
         feedRequests: 0,       // subscribeToSports requests received
         lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
@@ -402,7 +403,7 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                 const live = (id, home, away) => ({ AA: id, AB: MERIBETS_FOOTBALL, AC: 564, AD: 97257, AE: 2, AI: now - 1_800_000, AJ: false, AQ: home, AR: away, AT: 'League 564' });
                 // Answered encrypted, as the site may answer its POSTs: only the proxy, with the key, reads it.
                 const extra = state.meribetsExtra.matches.filter((m) => m.live).map(({ inHours, live: _, ...e }) => ({ AE: 2, AJ: false, ...e, AI: now + inHours * 3_600_000 }));
-                const list = { Status: 1, Data: [live(31999999, 'Started', 'Already'), live(MERIBETS_LIVE_MATCH, 'Live Home', 'Live Away'), ...extra] };
+                const list = { Status: 1, Data: state.meribetsLive ?? [live(31999999, 'Started', 'Already'), live(MERIBETS_LIVE_MATCH, 'Live Home', 'Live Away'), ...extra] };
                 res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-type': 'Encrypted', 'access-control-expose-headers': 'X-Type', ...cors });
                 return res.end(sealed(JSON.stringify(list)));
             }
@@ -500,6 +501,8 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setFeedMode: (mode) => { state.feedMode = mode; },
         setMeribetsFootball: (on) => { state.meribetsFootball = on; },
         setMeribetsPopular: (leagues) => { state.meribetsPopular = leagues; },
+        // The live list (/lc/AD009) as an array of events in the site's shape (AA id, AB sport, AE 2, AI kickoff, AO score ...); null: the default
+        setMeribetsLive: (events = null) => { state.meribetsLive = events; },
         // More matches ({ inHours, AA id, AB sport, AC league, AD country, AT league name, ...; live: true for the live list }) and sport names ({ id: name })
         setMeribetsExtra: ({ matches = [], sports = {} } = {}) => { state.meribetsExtra = { matches, sports }; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect

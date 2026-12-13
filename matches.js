@@ -45,6 +45,7 @@ export const SPORTS_LIST_PATH = '/pc/AD016';
 /** The operator's "no place in its order" (the site's pages read a missing sequence as this too). */
 export const NO_SEQUENCE = 1000;
 export const EVENT_PREMATCH = 1;
+export const EVENT_LIVE = 2;
 export const EVENT_FINISHED = 3;
 
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
@@ -76,7 +77,7 @@ export function listEvent(e) {
     return {
         id, sportId: int(e.AB), leagueId: int(e.AC), countryId: int(e.AD), state: int(e.AE),
         homeId: int(e.AF), awayId: int(e.AG), home: text(e.AQ), away: text(e.AR), league: text(e.AT),
-        kickoffMs: Number.isFinite(kickoff) && kickoff > 0 ? kickoff : null, markets: int(e.AH), bets: int(e.AL),
+        kickoffMs: Number.isFinite(kickoff) && kickoff > 0 ? kickoff : null, markets: int(e.AH), bets: int(e.AL), score: text(e.AO),
     };
 }
 

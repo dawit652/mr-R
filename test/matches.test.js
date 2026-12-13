@@ -29,13 +29,13 @@ const sportNames = new Map([[6046, 'Football'], [154830, 'Volleyball']]);
 test('an event of a match list is read into plain fields; outrights and events without an id are not matches', () => {
     assert.deepEqual(listEvent(list.Data[31447631]), {
         id: 31447631, sportId: 6046, leagueId: 564, countryId: 97257, state: 1, homeId: 101, awayId: 102,
-        home: 'Manchester City', away: 'Bradford City', league: 'EFL Cup', kickoffMs: KICKOFF + 3 * H, markets: 433, bets: 4,
+        home: 'Manchester City', away: 'Bradford City', league: 'EFL Cup', kickoffMs: KICKOFF + 3 * H, markets: 433, bets: 4, score: null,
     });
     assert.equal(listEvent(list.Data[23387260]), null, 'outright');
     for (const notOne of [null, 'x', {}, { AA: 'abc' }]) assert.equal(listEvent(notOne), null);
     assert.deepEqual(listEvent({ AA: '7', AQ: ' Home ', AI: 0 }), {
         id: 7, sportId: null, leagueId: null, countryId: null, state: null, homeId: null, awayId: null, home: 'Home', away: null, league: null, kickoffMs: null,
-        markets: null, bets: null,
+        markets: null, bets: null, score: null,
     });
 });
 

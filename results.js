@@ -19,13 +19,24 @@
 // RESULTS_KEEP_HOURS in RESULTS_FILE, so a restart loses none already seen. Only the sports mr-r reads (SPORTS: football
 // by default) have results: a match of another sport, once a list shows it, never gets one, and a result whose match no
 // list has shown yet waits, unseen, until one does.
+//
+// The socket alone misses matches: one that ends while no session page is up - a restart, a crash, a rebuilt session, a
+// 403/429 pause - is never announced again. So the live list (/lc/AD009, every live match, polled about once a minute) is
+// tracked too, saved with the results: a live match that leaves it, once `inferAfterMs` after its kickoff and in two lists
+// at least `confirmMs` apart, is a finished match - kept with the score it last showed and `inferred: true`. The socket's
+// own message, if it ever comes, replaces that with the real one (and counts whether the guess was right).
+//
+// Not every disappearance is a finish (a suspended or abandoned match leaves the list too), which is why such a result says
+// so, with when its score was last seen (`scoreSeenAt`): readers that want only the sure ones ask for inferred=0.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { EVENT_FINISHED, listEvent, namedEvent, sportNamesOf } from './matches.js';
+import { EVENT_FINISHED, EVENT_LIVE, listEvent, namedEvent, sportNamesOf } from './matches.js';
 
 export { EVENT_FINISHED };
 const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
+const PRUNE_EVERY_MS = 30_000;
+const LIVE_MAX_AGE_MS = 12 * 3_600_000; // a tracked live match that never ended in sight is forgotten this long after its kickoff
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
 const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const int = (v) => (Number.isSafeInteger(Number(v)) && v !== null && v !== '' ? Number(v) : null);
@@ -62,10 +73,20 @@ export class ResultsBook {
      * it was seen. maxEvents bounds the events known from match lists (the oldest kickoffs go first). sports: the sport
      * ids that have results (SPORTS); null: every sport.
      */
-    constructor({ keepMs, file = null, maxEvents = 50_000, sports = null, now = Date.now, logger = { info() {}, warn() {} } }) {
+    constructor({
+        keepMs, file = null, maxEvents = 50_000, sports = null, inferAfterMs = null, confirmMs = 30_000, now = Date.now, logger = { info() {}, warn() {} },
+    }) {
         this.keepMs = keepMs;
         this.file = file;
         this.maxEvents = maxEvents;
+        this.inferAfterMs = inferAfterMs; // null: a match that leaves the live list is never taken for finished
+        this.confirmMs = confirmMs;
+        this.onChange = null;      // called when a result is made or changed (proxy.js saves it soon after)
+        this.live = new Map();     // event id -> the live match as last listed (+ score, seenAt, missingSince): who may have ended
+        this.inferred = 0;         // results made from the live list ...
+        this.inferredConfirmed = 0; // ... later confirmed by the socket's message ...
+        this.inferredWrong = 0;    // ... of which the score was not the final one
+        this.pruneAt = 0;
         this.wanted = sports ? new Set(sports) : null;
         this.now = now;
         this.logger = logger;
@@ -93,8 +114,55 @@ export class ResultsBook {
             for (const [id, name] of sportNamesOf(body)) this.sports.set(id, name);
             return true;
         }
-        this.learnEvents(Array.isArray(body.Data) ? body.Data : Object.values(body.Data));
+        const list = Array.isArray(body.Data) ? body.Data : Object.values(body.Data);
+        this.learnEvents(list);
+        if (/^\/lc\/AD009$/.test(pathname)) this.trackLive(list);
         return true;
+    }
+
+    /**
+     * The live list as a whole: every live match of the sports read is remembered with its latest score, and one that was
+     * listed live and is gone from two lists (`confirmMs` apart), `inferAfterMs` or more after its kickoff, has ended.
+     */
+    trackLive(list) {
+        const at = this.now();
+        const listed = new Set();
+        for (const raw of list) {
+            const info = listEvent(raw);
+            if (!info || info.state !== EVENT_LIVE) continue;
+            listed.add(info.id);
+            if (!this.wants(info.sportId) || this.results.has(info.id)) continue;
+            const known = this.live.get(info.id);
+            if (!known || known.score !== info.score) this.dirty = true; // what is saved of the live matches: who, and the score
+            this.live.set(info.id, {
+                ...known, ...Object.fromEntries(Object.entries(info).filter(([, v]) => v !== null)),
+                firstSeenAt: known?.firstSeenAt ?? at, seenAt: at, missingSince: null,
+            });
+        }
+        for (const [id, e] of this.live) {
+            if (listed.has(id)) continue;
+            if (this.results.has(id)) {
+                this.live.delete(id);
+                this.dirty = true;
+                continue;
+            }
+            e.missingSince ??= at;
+            const kickoff = e.kickoffMs ?? e.firstSeenAt;
+            if (this.inferAfterMs !== null && e.score && at - e.missingSince >= this.confirmMs && at - kickoff >= this.inferAfterMs) this.infer(e, at);
+        }
+        while (this.live.size > this.maxEvents) this.live.delete(this.live.keys().next().value);
+    }
+
+    /** A live match that left the live list: a result with the score it last showed, marked as a guess. */
+    infer(e, at) {
+        const result = {
+            id: e.id, ...this.describe(e.id, e), score: e.score, detail: e.score, periods: {}, period: null, finishedAt: iso(at),
+            corrections: 0, messages: 0, seq: 0, updatedAt: null, inferred: true, scoreSeenAt: iso(e.seenAt),
+        };
+        this.results.set(e.id, result);
+        this.live.delete(e.id);
+        this.inferred++;
+        this.change(result, {});
     }
 
     /** Events of a match list (matches.js reads them): who plays, where and when. Results already kept get the names they were missing. */
@@ -163,26 +231,34 @@ export class ResultsBook {
         if (!score) return false;
         const detail = text(u.AD) ?? score;
         const seen = { score, detail, periods: periodScores(detail), period: text(u.AF) };
+        const known = this.live.get(id);
+        this.live.delete(id); // announced: no need to wait for it to leave the live list
         const result = this.results.get(id);
         if (!result) {
             const at = this.now();
             const fresh = {
-                id, ...this.describe(id), ...seen, finishedAt: iso(at), corrections: 0, messages: 1, seq: 0, updatedAt: null,
+                id, ...this.describe(id, known), ...seen, finishedAt: iso(at), corrections: 0, messages: 1, seq: 0, updatedAt: null,
             };
             this.results.set(id, fresh);
             this.change(fresh, {});
             return true;
         }
         result.messages++;
+        if (result.inferred) { // the guess meets the real thing
+            this.inferredConfirmed++;
+            if (result.score !== score) this.inferredWrong++;
+            this.change(result, { ...seen, inferred: false, scoreSeenAt: null });
+            return true;
+        }
         if (result.score === score && result.detail === detail && result.period === seen.period) return false;
         result.corrections++;
         this.change(result, seen);
         return true;
     }
 
-    /** Names and kickoff of an event, as far as a match list said. */
-    describe(id) {
-        const e = this.events.get(id);
+    /** Names and kickoff of an event, as far as a match list said (`fallback`: what else is known of it). */
+    describe(id, fallback = null) {
+        const e = this.events.get(id) ?? fallback;
         return {
             sportId: e?.sportId ?? null,
             sport: (e?.sportId != null && this.sports.get(e.sportId)) || null,
@@ -201,24 +277,25 @@ export class ResultsBook {
         Object.assign(result, fields, { seq: ++this.seq, updatedAt: iso(this.now()) });
         this.lastResultAt = this.now();
         this.dirty = true;
+        this.onChange?.();
     }
 
     // -- output ---------------------------------------------------------------------------------------------------
 
     /**
      * Results changed after `since` (a `next` of an earlier answer; 0 for all kept), oldest change first, at most
-     * `limit`, optionally of one sport (and only of the sports read). A result changes when it first comes, when it gets names it was missing and
+     * `limit`, optionally of one sport (and only of the sports read), without the inferred ones (inferred false). A result changes when it first comes, when it gets names it was missing and
      * when the site corrects its score: the same `id` then comes again, newer. `next` is what to pass as `since` to
      * continue; `reset` says `since` is beyond anything this book numbered (its file was lost): all kept results follow.
      * `names` ({ sports, countries, leagues, teams }: Maps, each optional, as proxy.js siteNames gives them) adds the
      * country and the league's and teams' names as the site shows them; the names the match lists gave stand in.
      */
-    read({ since = 0, limit = 500, sportId = null, names = {} } = {}) {
+    read({ since = 0, limit = 500, sportId = null, inferred = true, names = {} } = {}) {
         this.prune();
         const reset = since > this.seq;
         const from = reset ? 0 : since;
         const changed = [...this.results.values()]
-            .filter((r) => r.seq > from && (sportId === null || r.sportId === sportId) && this.shows(r))
+            .filter((r) => r.seq > from && (sportId === null || r.sportId === sportId) && (inferred || r.inferred !== true) && this.shows(r))
             .sort((a, b) => a.seq - b.seq);
         const results = changed.slice(0, limit).map((r) => this.named(r, names));
         const more = changed.length > results.length;
@@ -231,17 +308,27 @@ export class ResultsBook {
         const e = { sportId: r.sportId ?? null, leagueId: r.leagueId ?? null, countryId: r.countryId ?? null, homeId: r.homeId ?? null,
             awayId: r.awayId ?? null, league: r.league ?? null, home: r.home ?? null, away: r.away ?? null };
         const shown = namedEvent(e, { ...names, sports: names.sports ?? this.sports });
-        const { id, sportId, sport, leagueId, league, countryId, homeId, home, awayId, away, kickoff, ...rest } = r;
+        const { id, sportId, sport, leagueId, league, countryId, homeId, home, awayId, away, kickoff, inferred, scoreSeenAt, ...rest } = r;
         return {
             id,
             sportId: e.sportId, sport: shown.sport ?? sport ?? null, leagueId: e.leagueId, league: shown.league, countryId: e.countryId,
             country: shown.country, homeId: e.homeId, home: shown.home, awayId: e.awayId, away: shown.away, kickoff: kickoff ?? null, ...rest,
+            inferred: inferred === true, scoreSeenAt: scoreSeenAt ?? null,
         };
     }
 
-    /** Results and events older than keepMs (by kickoff, else by when they were seen) are dropped. */
-    prune() {
-        const cutoff = this.now() - this.keepMs;
+    /** Results and events older than keepMs (by kickoff, else by when they were seen) are dropped - at most every 30 s, so reads stay cheap. */
+    prune({ force = false } = {}) {
+        const now = this.now();
+        if (!force && now - this.pruneAt < PRUNE_EVERY_MS) return;
+        this.pruneAt = now;
+        const cutoff = now - this.keepMs;
+        for (const [id, e] of this.live) {
+            if ((e.kickoffMs ?? e.firstSeenAt) < Math.max(cutoff, now - LIVE_MAX_AGE_MS)) { // never ended in sight
+                this.live.delete(id);
+                this.dirty = true;
+            }
+        }
         for (const [id, r] of this.results) {
             const at = Date.parse(r.kickoff ?? r.finishedAt);
             if (at < cutoff) {
@@ -266,6 +353,9 @@ export class ResultsBook {
             lastUpdateAt: iso(this.lastUpdateAt),
             lastListAt: iso(this.lastListAt),
             knownEvents: this.events.size,
+            // The live list tracked: matches live now, results made from it and how many of those the socket confirmed or corrected
+            live: { tracked: this.live.size, inferring: this.inferAfterMs !== null, inferred: this.inferred,
+                confirmed: this.inferredConfirmed, wrong: this.inferredWrong, waiting: results.filter((r) => r.inferred === true).length },
             keepHours: this.keepMs / 3_600_000,
             errors: this.errors,
             lastError: this.lastError && { ...this.lastError, at: iso(this.lastError.at) },
@@ -276,36 +366,73 @@ export class ResultsBook {
 
     // -- file -----------------------------------------------------------------------------------------------------
 
-    /** Reads RESULTS_FILE. Never throws: a missing or broken file means no results yet. */
-    load() {
-        if (!this.file) return null;
-        let data;
+    /** The file's contents, or the reason it can't be read ('missing' for a file that is not there). */
+    readFile(file) {
         try {
-            data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+            const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (!Array.isArray(data?.results)) return { error: 'unexpected format' };
+            return { data };
         } catch (err) {
-            if (err.code !== 'ENOENT') this.logger.warn(`[results] ignoring ${this.file}: ${err.message}`);
-            return null;
+            return { error: err.code === 'ENOENT' ? 'missing' : err.message };
         }
-        if (!Array.isArray(data?.results)) {
-            this.logger.warn(`[results] ignoring ${this.file}: unexpected format`);
-            return null;
-        }
-        for (const r of data.results) if (int(r?.id) !== null && int(r.seq) !== null && this.wants(int(r.sportId))) this.results.set(r.id, r);
-        this.seq = Math.max(int(data.seq) ?? 0, ...[...this.results.values()].map((r) => r.seq));
-        this.prune();
-        this.dirty = false;
-        return { file: this.file, results: this.results.size };
     }
 
-    /** Writes RESULTS_FILE when something changed (or `force`), through a temporary file so a crash never leaves half a file. */
+    /**
+     * Reads RESULTS_FILE - or, when that is broken or missing, the copy of the file before it (the last save keeps one). Never
+     * throws: no usable file means no results yet. The live matches it saved are tracked again, so a match that ended
+     * while the proxy was down is found once the live list is read.
+     */
+    load() {
+        if (!this.file) return null;
+        let used = this.file;
+        let { data, error } = this.readFile(this.file);
+        if (!data) {
+            if (error !== 'missing') this.logger.warn(`[results] ignoring ${this.file}: ${error}`);
+            const backup = this.readFile(`${this.file}.bak`);
+            if (!backup.data) return null;
+            ({ data } = backup);
+            used = `${this.file}.bak`;
+            this.logger.warn(`[results] read the copy before it instead: ${used} (saved ${data.savedAt ?? '?'})`);
+        }
+        for (const r of data.results) if (int(r?.id) !== null && int(r.seq) !== null && this.wants(int(r.sportId))) this.results.set(r.id, r);
+        for (const e of Array.isArray(data.live) ? data.live : []) {
+            if (int(e?.id) !== null && !this.results.has(e.id) && this.wants(int(e.sportId)) && typeof e.seenAt === 'number') {
+                this.live.set(e.id, { ...e, missingSince: null });
+            }
+        }
+        this.seq = Math.max(int(data.seq) ?? 0, ...[...this.results.values()].map((r) => r.seq));
+        this.prune({ force: true });
+        this.dirty = false;
+        return { file: used, results: this.results.size, live: this.live.size };
+    }
+
+    /**
+     * Writes RESULTS_FILE when something changed (or `force`): to a temporary file, flushed to disk, then renamed over the
+     * file - so a crash never leaves half a file - after the file it replaces is kept as RESULTS_FILE.bak, which load() falls
+     * back on should the file ever be unreadable.
+     */
     save({ force = false } = {}) {
         if (!this.file || (!this.dirty && !force)) return false;
-        this.prune();
+        this.prune({ force: true });
         const at = this.now();
-        const body = JSON.stringify({ savedAt: iso(at), seq: this.seq, results: [...this.results.values()] });
+        const body = JSON.stringify({
+            savedAt: iso(at), seq: this.seq, results: [...this.results.values()],
+            live: [...this.live.values()].map(({ missingSince, ...e }) => e),
+        });
         fs.mkdirSync(path.dirname(this.file), { recursive: true });
         const tmp = `${this.file}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, body);
+        const fd = fs.openSync(tmp, 'w');
+        try {
+            fs.writeSync(fd, body);
+            fs.fsyncSync(fd);
+        } finally {
+            fs.closeSync(fd);
+        }
+        try {
+            fs.renameSync(this.file, `${this.file}.bak`);
+        } catch (err) {
+            if (err.code !== 'ENOENT') this.logger.warn(`[results] could not keep the last file as ${this.file}.bak: ${err.message}`);
+        }
         fs.renameSync(tmp, this.file);
         this.dirty = false;
         this.savedAt = at;

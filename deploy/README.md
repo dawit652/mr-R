@@ -454,18 +454,41 @@ in five minutes of `/sport/live` on 12 Dec 2026. The proxy keeps each one as it 
 `RESULTS_KEEP_HOURS` (48, from kickoff) in `RESULTS_FILE` (`.proxy-state/results.json`), so a restart
 loses none already seen.
 
-**There is no history.** The site keeps no results to ask for later: a result exists only if the match
-ends while mr-r is running. Matches that ended before it started, or while no session page was up -
-during a restart or a rebuild - are never known.
+**There is no history.** The site keeps no results to ask for later, and says a match ended once only. So a
+match that ends while no session page is listening - a restart (every update of mr-r is one), a crash, a
+rebuilt session, a 403/429 pause - would be missed for good. Two things keep that from happening:
+
+- **The live list is tracked.** The proxy reads the site's live list (`/lc/AD009`, every live match) every
+  `RESULTS_LIVE_SECONDS` (60, ±15%; one POST a minute, through the cache and the pacing) and remembers each
+  live match with the score it showed last - saved with the results, so a restart does not forget them. A live
+  match that has left the list in two reads at least 30 s apart, `RESULTS_INFER_MINUTES` (80) or more after its
+  kickoff, has ended: it becomes a result with that last score, marked **`inferred: true`** (`scoreSeenAt` says
+  when the score was last seen, `messages: 0`). Right after a restart the proxy finds, the same way, the matches
+  that ended while it was down.
+- **The socket's own message replaces the guess,** if it comes: the result comes again (newer `seq`) with the
+  site's final score and `inferred: false`. `/health` counts how it went (`results.live`: `inferred`,
+  `confirmed`, and `wrong` - those whose score had changed since it was last seen).
+
+A guess can be wrong: the score may have changed in the last minute before the match left the list, and a
+match that is suspended or abandoned leaves the list too. Readers that want the sure results only ask for
+`inferred=0`; readers that want every result, early, take both and replace an inferred one when it comes
+again. `RESULTS_INFER_MINUTES=off` never infers (the live list is still tracked); `RESULTS_LIVE_SECONDS=0`
+reads the live list only with the refresher below (every 5 minutes), which finds the same matches later.
+
+Results are saved to `RESULTS_FILE` 2 s after one is made or changed (and every 30 s while anything else
+changed, and at a graceful stop) - to a temporary file, flushed, and renamed over it, with the file before it
+kept as `results.json.bak`. A file that cannot be read (a disk that filled up, a crash at the wrong moment) no
+longer means starting from nothing: the proxy logs it and reads the copy before it.
 
 Only the sports mr-r reads have results - football by default (`SPORTS`, above).
 
 Who played comes from the site's match lists. So that every match has its names when it ends, not
-only those of the pages the session page shows, the proxy reads its pre-match lists, the live list
+only those of the pages the session page shows, the proxy reads its pre-match lists
 and the name lists every `RESULTS_REFRESH_MINUTES` (5, with ±20% jitter; never two reads at once; the
 first once a session page is up), through the same cache as `/api/matches` - so it adds at most one
-call per list and minute, and none while the 403/429 gate is closed. `RESULTS_REFRESH_MINUTES=0`
-turns it off: results then get the names of the lists the session pages and `/api/matches` load.
+call per list and minute, and none while the 403/429 gate is closed (the live list is the poller's, above).
+`RESULTS_REFRESH_MINUTES=0` turns it off: results then get the names of the lists the session pages,
+`/api/matches` and the live poller load.
 
 ```bash
 curl -s "127.0.0.1:8080/api/results"                     # every result kept, oldest first
@@ -479,7 +502,7 @@ curl -s "127.0.0.1:8080/api/results?since=57&sport=6046"  # football results tha
                  "away": "Team Altamura", "kickoff": "2026-12-12T16:00:00.000Z",
                  "score": "3:3", "detail": "3:3 (1H 2:2, 2H 1:1, PEN 0:0)", "periods": { "1H": "2:2", "2H": "1:1", "PEN": "0:0" },
                  "period": "FT", "finishedAt": "2026-12-12T17:55:40.000Z", "corrections": 0, "messages": 2,
-                 "seq": 61, "updatedAt": "2026-12-12T17:55:40.000Z" } ] }
+                 "seq": 61, "updatedAt": "2026-12-12T17:55:40.000Z", "inferred": false, "scoreSeenAt": null } ] }
 ```
 
 - Poll with the answer's `next` as `since=`. A result comes again (same `id`, newer `seq`) when it
@@ -493,10 +516,12 @@ curl -s "127.0.0.1:8080/api/results?since=57&sport=6046"  # football results tha
 - `country`, `league`, `home` and `away` are the names the site shows, as in `/api/matches`, from the
   name lists the refresher last read (the match lists' own names where those have none). Results saved
   by earlier versions load as they are, with `homeId`/`awayId` `null`.
-- `sport=` filters by sport id (football 6046); `limit=` 1-5000 (default 500). Reading makes no
-  upstream call. `GET /health` shows the counts under `results` (`lastUpdateAt`: the last live update
-  the socket brought - old means the page sees no matches; `knownEvents`: matches whose names are
-  known; `refresher`: its runs, the lists it last read and its last error).
+- `sport=` filters by sport id (football 6046); `inferred=0` leaves out the results made from the live
+  list; `limit=` 1-5000 (default 500). Reading makes no upstream call. `GET /health` shows the counts
+  under `results` (`lastUpdateAt`: the last live update the socket brought - old means the page sees no
+  matches; `knownEvents`: matches whose names are known; `live`: the matches tracked and the results made
+  from the live list; `poller`: its runs, last success and last error - after a failure it waits longer,
+  up to 5 minutes, and goes on by itself; `refresher`: its runs, the lists it last read and its last error).
 
 ### Data over a WebSocket: GET /api/ws/messages
 

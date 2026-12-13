@@ -779,6 +779,7 @@ async function mockResultsRefresher({ upstream, launch, direct, ports }) {
     // Matches and odds off: nothing but the refresher asks for the lists. Every 3 s (±20%) instead of every 5 minutes.
     const proxy = launch('results-refresher', ports.instances[10], {
         ...direct, TARGET_API_BASE: apiBase, SPORTS: 'all', MATCHES_ENABLED: 'off', ODDS_ENABLED: 'off', RESULTS_ENABLED: 'on', RESULTS_REFRESH_MINUTES: '0.05',
+        RESULTS_LIVE_SECONDS: '0', // the live poller (mockResultsSafetyNet) off: the refresher reads the live list
         REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
     });
     const c = client(proxy.url);
@@ -1053,6 +1054,116 @@ async function mockTopFeed({ upstream, launch, direct, ports, tmp }) {
         `?since=<the first run's next> -> reset ${before.reset}: the whole feed (${before.matches?.length} matches) - a place from before a restart can't be trusted`);
     second.kill();
     upstream.setMeribetsExtra();
+}
+
+async function mockResultsSafetyNet({ upstream, launch, direct, ports, tmp }) {
+    console.log('\n===== mock: no finished match missed - the live list tracked, inferred results, a restart, a breakdown, a broken file =====');
+    const apiBase = `http://127.0.0.1:${ports.site}${MERIBETS_API_PATH}`;
+    const stateDir = path.join(tmp, 'results-net');
+    const file = path.join(stateDir, 'results.json');
+    const kickedOff = Date.now() - 100 * 60_000; // 100 minutes ago
+    const live = (id, score, extra = {}) => ({
+        AA: id, AB: MERIBETS_FOOTBALL, AC: 3500, AD: 97257, AE: 2, AF: id, AG: id + 1, AI: kickedOff, AJ: false, AO: score,
+        AQ: `Net Home ${id % 100}`, AR: `Net Away ${id % 100}`, AT: 'Net League', ...extra,
+    });
+    const [A, B, D, VOLLEYBALL] = [33_100_001, 33_100_002, 33_100_004, 33_100_005];
+    const list = (...ids) => [live(A, '1:0'), live(B, '0:0'), live(33_100_003, '2:2', { AI: Date.now() - 20 * 60_000 }), live(D, '3:1'),
+        live(VOLLEYBALL, '1:0', { AB: 154830 })].filter((e) => ids.includes(e.AA));
+    upstream.setMeribetsLive(list(A, B, 33_100_003, D, VOLLEYBALL));
+    // The live list every second, a match that is gone from two lists (0.5 s apart) and kicked off any time ago has ended.
+    const env = {
+        ...direct, TARGET_API_BASE: apiBase, STATE_DIR: stateDir, MATCHES_ENABLED: 'off', ODDS_ENABLED: 'off', RESULTS_ENABLED: 'on',
+        RESULTS_REFRESH_MINUTES: '0', RESULTS_LIVE_SECONDS: '1', RESULTS_INFER_MINUTES: '80', REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0',
+        BLOCK_BACKOFF_STEPS_MS: '500,1000', BLOCK_PAUSE_MS: '2000',
+    };
+    const done = (...procs) => {
+        upstream.setMeribetsLive();
+        upstream.setApiMode('ok');
+        procs.forEach((p) => p.kill());
+    };
+    const first = launch('results-net-1', ports.instances[10], env, { ipc: true });
+    let c = client(first.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up (RESULTS_LIVE_SECONDS=1, football only)')) return done(first);
+    const waitFor = async (what, ms = 30_000) => {
+        let last;
+        for (const giveUpAt = Date.now() + ms; Date.now() < giveUpAt; await sleep(250)) {
+            last = await c.json('/health').catch(() => null);
+            if (last && what(last)) break;
+        }
+        return last;
+    };
+    const resultOf = async (id, q = '') => (await c.json(`/api/results${q}`)).results?.find((r) => r.id === id);
+
+    section('the live list tracked: the four football matches live, with their scores - not the volleyball one');
+    let health = await waitFor((h) => h.results?.live?.tracked >= 4);
+    check(health.results?.live?.tracked === 4 && health.results.poller?.runs >= 1 && health.results.poller.lastError === null && health.results.poller.everySec === 1,
+        `/health results: ${health.results?.live?.tracked} live matches tracked (expected 4), poller ${JSON.stringify(health.results?.poller)}`);
+    check(/\[results\] the live list is read every 1 s .*80 min or more after its kickoff, is a result marked inferred/.test(first.log()), 'the startup log says what is tracked');
+
+    section('a match leaves the live list while no message came: a result, marked inferred, with the last score');
+    upstream.setMeribetsLive(list(B, 33_100_003, D, VOLLEYBALL));
+    health = await waitFor((h) => h.results?.live?.inferred >= 1);
+    let a = await resultOf(A);
+    check(a?.inferred === true && a.score === '1:0' && a.home === 'Net Home 1' && a.away === 'Net Away 1' && a.league === 'Net League' && a.country === null
+        && a.period === null && a.sportId === MERIBETS_FOOTBALL && Boolean(a.scoreSeenAt) && a.messages === 0,
+    `/api/results: ${a?.home} v ${a?.away} ${a?.score}, inferred ${a?.inferred}, score seen ${a?.scoreSeenAt}`);
+    const [sure, bad] = [await c.json('/api/results?inferred=0'), await c.get('/api/results?inferred=x')];
+    check(sure.results?.length === 0 && bad.status === 400, `?inferred=0 leaves it out (${sure.results?.length} results); ?inferred=x -> ${bad.status}`);
+    check((await resultOf(B)) === undefined && (await resultOf(33_100_003)) === undefined,
+        'the matches still listed are no results; neither is one that kicked off 20 minutes ago');
+    check(health.results?.live?.tracked === 3 && health.results.live.waiting === 1, `tracked now ${health.results?.live?.tracked}, ${health.results?.live?.waiting} inferred result waiting for its message`);
+
+    section("the socket's message comes after all: it replaces the guess, and the book counts it wrong");
+    upstream.sendSocketText(`${JSON.stringify({
+        type: 1, target: 'ReceiveEventUpdates', arguments: [[{ AA: A, AB: '2:0', AD: '2:0 (1H 1:0, 2H 1:0)', AE: '90', AF: 'FT', AH: false, AI: 3 }], false],
+    })}\x1e`);
+    health = await waitFor((h) => h.results?.live?.confirmed >= 1);
+    a = await resultOf(A);
+    check(a?.inferred === false && a.score === '2:0' && a.period === 'FT' && a.corrections === 0 && a.scoreSeenAt === null
+        && health.results.live.wrong === 1 && health.results.live.waiting === 0 && (await c.json('/api/results?inferred=0')).results?.length === 1,
+    `the result is ${a?.score} ${a?.period}, inferred ${a?.inferred}; confirmed ${health.results?.live?.confirmed}, wrong ${health.results?.live?.wrong}`);
+
+    section('regaining access: the site refuses every call, a match ends meanwhile, the poller goes on when it answers again');
+    upstream.setApiMode('block403');
+    await sleep(2500);
+    upstream.setMeribetsLive(list(33_100_003, D, VOLLEYBALL)); // B ends
+    health = await waitFor((h) => h.results?.poller?.failuresInARow >= 1 || h.upstream?.backoff?.state !== 'open', 15_000);
+    check((await resultOf(B)) === undefined, `B is not known to have ended while the site refuses (poller failures ${health.results?.poller?.failuresInARow}, gate ${health.upstream?.backoff?.state})`);
+    upstream.setApiMode('ok');
+    health = await waitFor((h) => h.results?.live?.inferred >= 2, 40_000);
+    const b = await resultOf(B);
+    check(b?.inferred === true && b.score === '0:0' && health.results?.poller?.failuresInARow === 0 && health.results.poller.lastError === null,
+        `B is a result once the site answers: ${b?.score} inferred ${b?.inferred}; poller failures in a row ${health.results?.poller?.failuresInARow}`);
+    check(!/Error|crash|uncaught/i.test(first.log().split('\n').filter((l) => /\[results\]/.test(l)).join('\n')), 'no error in the results lines of the log');
+
+    section('a crash, and a match ends while the proxy is down: found when it is back, from the file');
+    await sleep(3000); // a result is saved 2 s after it is made - a crash right then loses nothing
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    check(saved.results?.length === 2 && saved.live?.length === 2 && fs.existsSync(`${file}.bak`),
+        `the file has the ${saved.results?.length} results and the ${saved.live?.length} live matches, saved soon after the result was made; the copy before it is kept`);
+    first.kill();
+    await first.exited;
+    upstream.setMeribetsLive(list(33_100_003, VOLLEYBALL)); // D ends while it is down
+    const second = launch('results-net-2', ports.instances[10], env, { ipc: true });
+    c = client(second.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up again')) return done(second);
+    check(/\(2 read back, 2 live matches tracked\)/.test(second.log()), 'the startup log says what was read back');
+    health = await waitFor((h) => h.results?.live?.inferred >= 1);
+    const d = await resultOf(D);
+    check(d?.inferred === true && d.score === '3:1' && d.home === 'Net Home 4' && (await c.json('/api/results')).results?.length === 3,
+        `D ended while it was down: ${d?.home} v ${d?.away} ${d?.score}, inferred ${d?.inferred}; ${(await c.json('/api/results')).results?.length} results in all (A and B kept)`);
+
+    section('the file broken: the copy before it is read');
+    const code = await Promise.race([second.stop(), sleep(20_000).then(() => 'timeout')]);
+    check(code === 0, `graceful stop (exit ${code})`);
+    fs.writeFileSync(file, '{"savedAt":"cut off in the middle');
+    const third = launch('results-net-3', ports.instances[10], env);
+    c = client(third.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up with a broken file')) return done(third);
+    const restored = await c.json('/api/results');
+    check(/ignoring .*results\.json/.test(third.log()) && /read the copy before it instead/.test(third.log()) && restored.results?.length >= 2,
+        `results.json unreadable: the proxy started all the same and read results.json.bak (${restored.results?.length} results: ${restored.results?.map((r) => r.id).join(', ')})`);
+    done(third);
 }
 
 async function mockFootballOnly({ upstream, launch, direct, ports }) {
@@ -1440,7 +1551,7 @@ async function runMock() {
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
         : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockUpcomingMatches, mockOdds, mockLeagues, mockResultsRefresher,
-            mockTopFeed, mockFootballOnly, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
+            mockTopFeed, mockFootballOnly, mockResultsSafetyNet, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {

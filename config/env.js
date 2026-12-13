@@ -113,6 +113,8 @@ export function loadConfig(env = process.env) {
         }
         SPORTS = [...new Set(items.map(Number))];
     }
+    // A live match that leaves the live list is a finished one this many minutes after its kickoff (results.js); off: never.
+    const RESULTS_INFER_MS = /^(off|none)$/i.test(raw('RESULTS_INFER_MINUTES') ?? '') ? null : number('RESULTS_INFER_MINUTES', 80, { min: 0, max: 600 }) * 60_000;
     const TOP_SPORTS = ids('TOP_SPORTS', 'sport ids');
     const unread = SPORTS ? TOP_SPORTS.filter((id) => !SPORTS.includes(id)) : [];
     if (unread.length) {
@@ -271,6 +273,10 @@ export function loadConfig(env = process.env) {
         // How often (jittered) the site's match lists and names are read while results are on, so that every match has
         // its names when it ends - the session page alone loads only the lists of the pages it shows (0 = never)
         RESULTS_REFRESH_MS: number('RESULTS_REFRESH_MINUTES', 5, { min: 0, max: 24 * 60 }) * 60_000,
+        // How often (jittered) the live list is read to track which matches are live, so that one that ends while the session
+        // page's socket is down is still found (0 = never: only the refresher above reads it). Slower after failures.
+        RESULTS_LIVE_MS: number('RESULTS_LIVE_SECONDS', 60, { min: 0, max: 3600 }) * 1000,
+        RESULTS_INFER_MS,
         // The sports read from meribets' match lists, for every answer (null: every sport) - football's id by default
         SPORTS,
         // Upcoming matches and leagues from meribets' pre-match lists (matches.js, GET /api/matches, GET /api/leagues): its
