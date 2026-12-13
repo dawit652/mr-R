@@ -2557,8 +2557,7 @@ function startTopRefresher() {
                 topRun.lastOkAt = Date.now();
                 const line = `[top] ${r.matches} matches of ${r.chosen} leagues in the feed (of ${r.upcoming} upcoming matches in ${r.leagues} leagues `
                     + `kicking off within ${config.TOP_DAYS_MS / 86_400_000} days)`;
-                if (first) log(line);
-                else logEvery(30 * 60_000, 'top-selected', log, line);
+                logEvery(first ? 0 : 30 * 60_000, 'top-selected', log, line); // the first of the run, then every 30 minutes
             }
         } catch (err) {
             topRun.lastError = { at: Date.now(), message: err.message };
