@@ -132,6 +132,8 @@ const feed = new FeedState({ refreshMs: config.FEED_REFRESH_MS, timeoutMs: confi
 const results = new ResultsBook({
     keepMs: config.RESULTS_KEEP_MS, file: config.RESULTS_ENABLED ? config.RESULTS_FILE : null, sports: config.SPORTS, logger,
     inferAfterMs: config.RESULTS_INFER_MS, confirmMs: Math.min(30_000, (config.RESULTS_LIVE_MS || 60_000) / 2), // two lists this far apart
+    resumeGraceMs: 2 * (config.RESULTS_LIVE_MS || 60_000), // a socket listening again after a gap: two lists' time to speak of a match
+    gapWaitMs: 10 * (config.RESULTS_LIVE_MS || 60_000), // a socket down: ten lists' time to come back before what left is guessed
 });
 const resultsOnDisk = results.load();
 const top = new TopFeed({ file: config.TOP_ENABLED ? config.TOP_FILE : null, oddsAgeScale: config.TOP_ODDS_AGE_SCALE, logger });
@@ -538,7 +540,7 @@ function warnIfApiBaseUnseen() {
 
 /**
  * Records what the page's own WebSockets receive, for GET /api/ws/messages - through a DevTools session of its
- * own, so nothing is injected into the page and nothing is sent on the sockets. `onClosed` is called when one closes.
+ * own, so nothing is injected into the page and nothing is sent on the sockets. `onClosed(socketId)` is called when one closes.
  */
 async function watchSockets(page, socketLog, onClosed = null) {
     const safely = (record) => (event) => {
@@ -559,7 +561,7 @@ async function watchSockets(page, socketLog, onClosed = null) {
         cdp.on('Network.webSocketFrameReceived', safely(({ requestId, response }) => socketLog.received(requestId, response)));
         cdp.on('Network.webSocketClosed', safely(({ requestId }) => {
             socketLog.closed(requestId);
-            onClosed?.();
+            onClosed?.(requestId);
         }));
         cdp.on('Network.webSocketHandshakeResponseReceived', safely(({ requestId, response }) => {
             if (response?.status !== 403 && response?.status !== 429) return;
@@ -633,7 +635,8 @@ async function createSession(route, browser) {
         feed: null, // the sports feed on this page (watchFeed)
     };
     watchFeed(session); // before the page loads: the site's menu is the first thing its socket receives
-    if (config.RESULTS_ENABLED) session.socketLog.listen((value) => {
+    if (config.RESULTS_ENABLED) session.socketLog.listen((value, { id }) => {
+        if (value?.target === 'ReceiveEventUpdates') session.updatesSocket = id; // its closing is a gap in what the results hear
         if (process.env.DEBUG_RESULTS && value?.target === 'ReceiveEventUpdates') {
             try {
                 const c = value.arguments.at(-1) === true;
@@ -649,7 +652,7 @@ async function createSession(route, browser) {
         await page.setUserAgent(pool.userAgent);
         if (config.PAGE_VIEWPORT) await page.setViewport(config.PAGE_VIEWPORT);
         watchApiTraffic(page);
-        await watchSockets(page, session.socketLog, () => socketClosed(session)); // before the page loads, so its sockets are seen from the start
+        await watchSockets(page, session.socketLog, (socketId) => socketClosed(session, socketId)); // before the page loads, so its sockets are seen from the start
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
         page.on('close', () => markSessionBroken(session, 'page closed'));
         const res = await page.goto(TARGET_HOME_URL, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
@@ -755,6 +758,7 @@ function markSessionBroken(session, reason) {
     session.page.close().catch(() => {}); // frees a hung renderer right away; calls on it fail over to the next session
     const { route } = session;
     if (session !== route.session || route.removed || pool.shuttingDown) return;
+    results.socketGap(); // its socket is gone with it: what ends until the next page listens is not heard
     logError(`[session] ${route.label}: session #${session.id} broken: ${reason}`);
     refreshRoute(route, reason).catch(() => {});
 }
@@ -941,11 +945,14 @@ const SOCKET_REBUILD_SPACING_MS = 2 * 60_000;
  * A WebSocket of a session page closed. Pages may open another (SignalR's automatic reconnect: at once, then after 2, 10
  * and 30 s - and then never again), and some open sockets only for a moment (the feed's): a page left with none open WS_REOPEN_SEC later is
  * rebuilt then, not after WS_STALE_SEC of quiet, so that the messages the site sends meanwhile are missed for seconds
- * rather than minutes. A socket that closes may be the first sign of the network going: that is checked at once.
+ * rather than minutes. A socket that closes may be the first sign of the network going: that is checked at once. The one
+ * that brought the match updates closing is a gap in what the results hear (ResultsBook.socketGap): until updates come
+ * again, a match that leaves the live list may have ended unheard, and is guessed rather than waited for.
  */
-function socketClosed(session) {
+function socketClosed(session, socketId) {
     const { route } = session;
     if (session.retired || session !== route.session || pool.shuttingDown) return;
+    if (socketId !== undefined && socketId === session.updatesSocket) results.socketGap();
     network.check().catch(() => {});
     if (!config.WS_REOPEN_MS || session.reopenTimer) return;
     session.reopenTimer = setTimeout(() => {
@@ -1041,6 +1048,7 @@ const duration = (ms) => (ms >= 90 * 60_000 ? `${(ms / 3_600_000).toFixed(1)} h`
 
 network.onDown = ({ since, error }) => {
     lastLogged.set('network-down', Date.now()); // whileNetworkDown says it again 5 minutes from now
+    results.socketGap(); // what ends now is not heard: matches that leave the live list meanwhile are guessed, not waited for
     logError(`[network] the site cannot be reached: no connection to ${network.host} since ${iso(since)} (${error}) - background calls `
         + 'and session rebuilds wait until it can be, and pick up again by themselves then');
 };
@@ -3171,7 +3179,9 @@ server = app.listen(PORT, HOST, async (err) => {
             log(`[results] the live list is read every ${config.RESULTS_LIVE_MS / 1000} s (RESULTS_LIVE_SECONDS)${config.RESULTS_INFER_MS === null
                 ? ' to track the live matches; a match that leaves it is not taken for finished (RESULTS_INFER_MINUTES=off)'
                 : `: a live match that leaves it, ${config.RESULTS_INFER_MS / 60_000} min or more after its kickoff, is a result marked inferred `
-                    + '(RESULTS_INFER_MINUTES), which the socket\'s message replaces if it comes'}`);
+                    + '(RESULTS_INFER_MINUTES), which the socket\'s message replaces if it comes - unless the socket covers that match and has '
+                    + 'listened since it was last live: then the socket\'s message is waited for (up to 90 min), not guessed; and while the '
+                    + `socket is down, it is waited for ${duration(results.gapWaitMs)} to come back`}`);
         } else {
             logWarn('[results] RESULTS_LIVE_SECONDS=0: the live list is read only every RESULTS_REFRESH_MINUTES, so matches that end while the socket is down are found late');
         }

@@ -113,8 +113,9 @@ export function loadConfig(env = process.env) {
         }
         SPORTS = [...new Set(items.map(Number))];
     }
-    // A live match that leaves the live list is a finished one this many minutes after its kickoff (results.js); off: never.
-    const RESULTS_INFER_MS = /^(off|none)$/i.test(raw('RESULTS_INFER_MINUTES') ?? '') ? null : number('RESULTS_INFER_MINUTES', 80, { min: 0, max: 600 }) * 60_000;
+    // A live match that leaves the live list may be a finished one this many minutes after its kickoff (results.js) - not
+    // before 105: two halves of 45 and the break of 15 are the least a football match lasts; off: never.
+    const RESULTS_INFER_MS = /^(off|none)$/i.test(raw('RESULTS_INFER_MINUTES') ?? '') ? null : number('RESULTS_INFER_MINUTES', 105, { min: 0, max: 600 }) * 60_000;
     const TOP_SPORTS = ids('TOP_SPORTS', 'sport ids');
     const unread = SPORTS ? TOP_SPORTS.filter((id) => !SPORTS.includes(id)) : [];
     if (unread.length) {

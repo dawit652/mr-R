@@ -221,9 +221,9 @@ test('CHROME_EXTRA_ARGS splits before each --, keeping values with spaces', () =
     assert.deepEqual(c.CHROME_EXTRA_ARGS, ['--host-resolver-rules=MAP a.test 127.0.0.1,MAP b.test 127.0.0.1', '--lang=en']);
 });
 
-test('RESULTS_LIVE_SECONDS and RESULTS_INFER_MINUTES: the live list read every minute, a match that leaves it finished after 80 minutes', () => {
+test('RESULTS_LIVE_SECONDS and RESULTS_INFER_MINUTES: the live list read every minute, a match that leaves it finished after 105 minutes', () => {
     const d = loadConfig({});
-    assert.deepEqual([d.RESULTS_LIVE_MS, d.RESULTS_INFER_MS], [60_000, 80 * 60_000]);
+    assert.deepEqual([d.RESULTS_LIVE_MS, d.RESULTS_INFER_MS], [60_000, 105 * 60_000], 'two halves of 45 and the break: the least a match lasts');
     const set = loadConfig({ RESULTS_LIVE_SECONDS: '15', RESULTS_INFER_MINUTES: '95' });
     assert.deepEqual([set.RESULTS_LIVE_MS, set.RESULTS_INFER_MS], [15_000, 95 * 60_000]);
     assert.equal(loadConfig({ RESULTS_LIVE_SECONDS: '0' }).RESULTS_LIVE_MS, 0, '0: the live list is read with the refresher only');

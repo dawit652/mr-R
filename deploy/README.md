@@ -461,15 +461,28 @@ rebuilt session, a 403/429 pause - would be missed for good. Two things keep tha
 - **The live list is tracked.** The proxy reads the site's live list (`/lc/AD009`, every live match) every
   `RESULTS_LIVE_SECONDS` (60, ±15%; one POST a minute, through the cache and the pacing) and remembers each
   live match with the score it showed last - saved with the results, so a restart does not forget them. A live
-  match that has left the list in two reads at least 30 s apart, `RESULTS_INFER_MINUTES` (80) or more after its
-  kickoff, has ended: it becomes a result with that last score, marked **`inferred: true`** (`scoreSeenAt` says
-  when the score was last seen, `messages: 0`). Right after a restart the proxy finds, the same way, the matches
-  that ended while it was down.
+  match that has left the list in two reads at least 30 s apart, `RESULTS_INFER_MINUTES` (105 - two halves and the
+  break, the least a match lasts) or more after its kickoff, may have ended: it becomes a result with that last
+  score, marked **`inferred: true`** (`scoreSeenAt` says when the score was last seen, `messages: 0`). Right after
+  a restart the proxy finds, the same way, the matches that ended while it was down.
+- **But not while the socket can still tell.** Matches leave the live list before they end too: on 13 Dec 2026, 24
+  of 26 guesses that the socket later answered had the wrong score - those matches played on. So a match the
+  socket covers (it has sent a live update of it - the site sends them for every live match), gone from the list
+  while the socket has listened without a gap since the match was last live, is **held**: its end is the socket's
+  to announce, and nothing is guessed. What counts as a gap: no update at all for 3 minutes (with matches live the
+  site sends them every few seconds), the socket that brings them closing, the network going, the session page
+  breaking - and every restart. In a gap, a match that leaves the list waits up to 10 minutes (ten reads of the
+  live list) for the socket to come back; once it is back, it has 2 minutes (two reads) to speak of the match - one
+  that plays on is spoken of, and held. A match it says nothing of ended in the gap, unheard: that one is guessed.
+  A held match the socket says nothing more of for 90 minutes is guessed after all, so none is lost.
 - **The socket's own message replaces the guess,** if it comes: the result comes again (newer `seq`) with the
-  site's final score and `inferred: false`. `/health` counts how it went (`results.live`: `inferred`,
-  `confirmed`, and `wrong` - those whose score had changed since it was last seen).
+  site's final score and `inferred: false`. And a guess whose match turns out to be live - listed live again, or
+  a live update from the socket - is **withdrawn**: it is no longer read, and the match is tracked again (a
+  reader that took it gets the real result by the same `id` later). `/health` counts how it went
+  (`results.live`: `inferred`; `confirmed`, and of those `wrong` - whose score had changed since it was last
+  seen; `withdrawn`; `held`: matches held right now; `listening`: whether the socket is listening without a gap).
 
-A guess can be wrong: the score may have changed in the last minute before the match left the list, and a
+A guess can still be wrong: the score may have changed in the last minute before the match left the list, and a
 match that is suspended or abandoned leaves the list too. Readers that want the sure results only ask for
 `inferred=0`; readers that want every result, early, take both and replace an inferred one when it comes
 again. `RESULTS_INFER_MINUTES=off` never infers (the live list is still tracked); `RESULTS_LIVE_SECONDS=0`
@@ -519,9 +532,9 @@ curl -s "127.0.0.1:8080/api/results?since=57&sport=6046"  # football results tha
 - `sport=` filters by sport id (football 6046); `inferred=0` leaves out the results made from the live
   list; `limit=` 1-5000 (default 500). Reading makes no upstream call. `GET /health` shows the counts
   under `results` (`lastUpdateAt`: the last live update the socket brought - old means the page sees no
-  matches; `knownEvents`: matches whose names are known; `live`: the matches tracked and the results made
-  from the live list, and `unannounced`: score changes the live list showed since the socket last announced
-  anything; `poller`: its runs, last success and last error - after a failure it waits longer, up to 2 minutes,
+  matches; `knownEvents`: matches whose names are known; `live`: the matches tracked, the results made
+  from the live list and how they went (above), and `unannounced`: score changes the live list showed since the
+  socket last announced anything; `poller`: its runs, last success and last error - after a failure it waits longer, up to 2 minutes,
   and goes on by itself, at once when the site can be reached again after an outage; `refresher`: its runs, the
   lists it last read and its last error).
 - **A socket that goes deaf is replaced.** The socket can stay open and keep receiving the site's pings while its

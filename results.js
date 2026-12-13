@@ -23,8 +23,19 @@
 // The socket alone misses matches: one that ends while no session page is up - a restart, a crash, a rebuilt session, a
 // 403/429 pause - is never announced again. So the live list (/lc/AD009, every live match, polled about once a minute) is
 // tracked too, saved with the results: a live match that leaves it, once `inferAfterMs` after its kickoff and in two lists
-// at least `confirmMs` apart, is a finished match - kept with the score it last showed and `inferred: true`. The socket's
-// own message, if it ever comes, replaces that with the real one (and counts whether the guess was right).
+// at least `confirmMs` apart, may be a finished match - kept with the score it last showed and `inferred: true`. The
+// socket's own message, if it ever comes, replaces that with the real one (and counts whether the guess was right).
+//
+// But matches leave the live list before they end, too (13 Dec 2026, on the site: 24 of the 26 guesses the socket later
+// answered had the wrong score - the matches played on). So no guess is made while the socket can still say how a match
+// ended: when it has spoken of that match (a live update, AI 2 - the site sends them for every live match, subscribed or
+// not) and has listened without a gap since the match was last seen live, the match is `held` - its end is the socket's
+// to announce. A gap is a long silence (SOCKET_GAP_MS), or proxy.js telling of one (socketGap: the socket that brings the
+// updates closed, the network went, the page broke), and every start: what ended in it was never announced. In a gap, a
+// match that leaves the list waits `gapWaitMs` for the socket to come back; once it listens again, it has `resumeGraceMs`
+// to speak of the match (one that plays on is spoken of again, and held), and what it says nothing of is guessed. A match
+// held HOLD_MAX_MS with no word is guessed after all, and a guess whose match shows up live again - in the list, or in the
+// socket's updates - is withdrawn.
 //
 // Not every disappearance is a finish (a suspended or abandoned match leaves the list too), which is why such a result says
 // so, with when its score was last seen (`scoreSeenAt`): readers that want only the sure ones ask for inferred=0.
@@ -41,6 +52,12 @@ const MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
 const PRUNE_EVERY_MS = 30_000;
 const LIVE_MAX_AGE_MS = 12 * 3_600_000; // a tracked live match that never ended in sight is forgotten this long after its kickoff
 const RECENT_LIST_MS = 5 * 60_000; // a score change counts as unannounced only against a list read this recently
+// No ReceiveEventUpdates for this long: a gap in what the socket heard (with live matches on, the site sends them every
+// few seconds), so what ended before is guessed rather than waited for
+export const SOCKET_GAP_MS = 3 * 60_000;
+// A held match - gone from the live list, the socket listening - with no word from the socket this long after it was last
+// seen live is guessed after all: longer than what is left of any match, extra time and penalties included
+export const HOLD_MAX_MS = 90 * 60_000;
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
 const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const int = (v) => (Number.isSafeInteger(Number(v)) && v !== null && v !== '' ? Number(v) : null);
@@ -78,18 +95,25 @@ export class ResultsBook {
      * ids that have results (SPORTS); null: every sport.
      */
     constructor({
-        keepMs, file = null, maxEvents = 50_000, sports = null, inferAfterMs = null, confirmMs = 30_000, now = Date.now, logger = { info() {}, warn() {} },
+        keepMs, file = null, maxEvents = 50_000, sports = null, inferAfterMs = null, confirmMs = 30_000, resumeGraceMs = 2 * 60_000,
+        gapWaitMs = 10 * 60_000, now = Date.now, logger = { info() {}, warn() {} },
     }) {
         this.keepMs = keepMs;
         this.file = file;
         this.maxEvents = maxEvents;
         this.inferAfterMs = inferAfterMs; // null: a match that leaves the live list is never taken for finished
         this.confirmMs = confirmMs;
+        this.resumeGraceMs = resumeGraceMs; // after a gap, the socket listening again: no guess for this long - it may speak of the match
+        this.gapWaitMs = gapWaitMs; // in a gap, a match that left the list waits this long for the socket to come back
         this.onChange = null;      // called when a result is made or changed (proxy.js saves it soon after)
         this.live = new Map();     // event id -> the live match as last listed (+ score, seenAt, missingSince): who may have ended
         this.inferred = 0;         // results made from the live list ...
         this.inferredConfirmed = 0; // ... later confirmed by the socket's message ...
         this.inferredWrong = 0;    // ... of which the score was not the final one
+        this.withdrawn = 0;        // ... and guesses withdrawn: the match was live again
+        this.heard = new Map();    // event id -> { at, score }: the socket's last live update of it - it covers that match
+        this.listeningSince = null; // since when the socket has listened without a gap (null: in one - none heard since)
+        this.gapAt = now();        // when the gap it is in began (socketGap, or the start: nothing heard yet)
         this.pruneAt = 0;
         this.wanted = sports ? new Set(sports) : null;
         this.now = now;
@@ -138,14 +162,17 @@ export class ResultsBook {
             const info = listEvent(raw);
             if (!info || info.state !== EVENT_LIVE) continue;
             listed.add(info.id);
-            if (!this.wants(info.sportId) || this.results.has(info.id)) continue;
+            if (!this.wants(info.sportId)) continue;
+            const result = this.results.get(info.id);
+            if (result && result.inferred !== true) continue; // the socket said it ended: the list is behind
+            if (result) this.withdraw(info.id, { track: false }); // guessed finished, yet live: the guess goes; tracked again below
             const known = this.live.get(info.id);
             if (!known || known.score !== info.score) this.dirty = true; // what is saved of the live matches: who, and the score
             // A change since a recent list (not one read back from the file hours later) that the socket should have announced
             if (known?.score && info.score && known.score !== info.score && at - known.seenAt <= RECENT_LIST_MS) this.unannounced++;
             this.live.set(info.id, {
                 ...known, ...Object.fromEntries(Object.entries(info).filter(([, v]) => v !== null)),
-                firstSeenAt: known?.firstSeenAt ?? at, seenAt: at, missingSince: null,
+                firstSeenAt: known?.firstSeenAt ?? at, seenAt: at, missingSince: null, held: false,
             });
         }
         for (const [id, e] of this.live) {
@@ -157,21 +184,84 @@ export class ResultsBook {
             }
             e.missingSince ??= at;
             const kickoff = e.kickoffMs ?? e.firstSeenAt;
-            if (this.inferAfterMs !== null && e.score && at - e.missingSince >= this.confirmMs && at - kickoff >= this.inferAfterMs) this.infer(e, at);
+            if (this.inferAfterMs === null || at - e.missingSince < this.confirmMs || at - kickoff < this.inferAfterMs) continue;
+            // The socket's own word on the match: it covers it, and its score may be newer than the list's
+            const heard = this.heard.get(id);
+            const lastLive = Math.max(e.seenAt, heard?.at ?? 0);
+            e.held = at - lastLive < HOLD_MAX_MS && this.waitsForSocket(e, heard, lastLive, at);
+            if (e.held) continue;
+            const fromSocket = Boolean(heard?.score) && heard.at > e.seenAt;
+            const score = fromSocket ? heard.score : e.score;
+            if (score) this.infer(e, at, score, fromSocket ? heard.at : e.seenAt);
         }
         while (this.live.size > this.maxEvents) this.live.delete(this.live.keys().next().value);
     }
 
-    /** A live match that left the live list: a result with the score it last showed, marked as a guess. */
-    infer(e, at) {
+    /** A live match that left the live list: a result with the score it last showed (`seenAt`), marked as a guess. */
+    infer(e, at, score, seenAt) {
         const result = {
-            id: e.id, ...this.describe(e.id, e), score: e.score, detail: e.score, periods: {}, period: null, finishedAt: iso(at),
-            corrections: 0, messages: 0, seq: 0, updatedAt: null, inferred: true, scoreSeenAt: iso(e.seenAt),
+            id: e.id, ...this.describe(e.id, e), score, detail: score, periods: {}, period: null, finishedAt: iso(at),
+            corrections: 0, messages: 0, seq: 0, updatedAt: null, inferred: true, scoreSeenAt: iso(seenAt),
         };
         this.results.set(e.id, result);
         this.live.delete(e.id);
         this.inferred++;
         this.change(result, {});
+    }
+
+    /**
+     * A guess the match proved wrong: it is live again. The result goes (a reader that took it gets the real one, by the
+     * same id, when the match ends), and the match is tracked again - as seen live now (`track`), unless the caller does it.
+     */
+    withdraw(id, { track = true } = {}) {
+        const r = this.results.get(id);
+        if (r?.inferred !== true) return false;
+        this.results.delete(id);
+        if (track) {
+            const at = this.now();
+            this.live.set(id, {
+                ...this.events.get(id), id, sportId: r.sportId, leagueId: r.leagueId, countryId: r.countryId, homeId: r.homeId,
+                awayId: r.awayId, home: r.home, away: r.away, league: r.league, kickoffMs: Date.parse(r.kickoff ?? '') || null,
+                score: r.score, firstSeenAt: at, seenAt: at, missingSince: null, held: false,
+            });
+        }
+        this.withdrawn++;
+        this.dirty = true;
+        this.onChange?.();
+        return true;
+    }
+
+    /**
+     * Whether a match gone from the live list (`e`) is the socket's to announce, not guessed yet. While the socket listens:
+     * if it covers the match (`heard`) and has listened since the match was last live - it would have said had the match
+     * ended - or if it has only just begun to listen again after a gap (resumeGraceMs: it may yet speak of the match). In a
+     * gap: for gapWaitMs from the gap's start or the match's leaving the list, whichever is later - the socket is usually
+     * back by then, and the rules above decide.
+     */
+    waitsForSocket(e, heard, lastLive, at) {
+        const gap = this.gapSince(at);
+        if (gap !== null) return at - Math.max(gap, e.missingSince) < this.gapWaitMs;
+        return (Boolean(heard) && this.listeningSince <= lastLive) || at - this.listeningSince < this.resumeGraceMs;
+    }
+
+    /**
+     * When the gap the socket is in began - null while it listens: updates coming, none missing for SOCKET_GAP_MS since
+     * listeningSince. A match that ended in a gap was never announced.
+     */
+    gapSince(at = this.now()) {
+        if (this.listeningSince === null) return this.gapAt; // socketGap(), or the start: nothing heard since
+        return at - this.lastUpdateAt > SOCKET_GAP_MS ? this.lastUpdateAt : null; // or silent since its last update
+    }
+
+    /**
+     * A gap in what the socket hears, as proxy.js knows of one: the socket that brings the updates closed, the network went,
+     * the session page broke. Matches that leave the live list wait for it to come back (gapWaitMs), then the rules of
+     * waitsForSocket decide; the next update ends the gap.
+     */
+    socketGap() {
+        if (this.listeningSince === null) return; // in one already: it began earlier
+        this.gapAt = this.gapSince() ?? this.now();
+        this.listeningSince = null;
     }
 
     /** Events of a match list (matches.js reads them): who plays, where and when. Results already kept get the names they were missing. */
@@ -219,7 +309,9 @@ export class ResultsBook {
             if (record.target === 'ReceiveEventUpdates') {
                 const updates = unpackArgument(args[0], compressed);
                 if (!Array.isArray(updates)) return 0;
-                this.lastUpdateAt = this.now();
+                const at = this.now();
+                if (this.listeningSince === null || at - this.lastUpdateAt > SOCKET_GAP_MS) this.listeningSince = at; // after a gap
+                this.lastUpdateAt = at;
                 this.unannounced = 0;
                 let changed = 0;
                 for (const u of updates) changed += this.update(u) ? 1 : 0;
@@ -232,17 +324,23 @@ export class ResultsBook {
         return 0;
     }
 
-    /** One event's update. Only a finished one (AI 3) makes or changes a result. */
+    /**
+     * One event's update. Only a finished one (AI 3) makes or changes a result; a live one (AI 2) says the socket covers
+     * the match - and that it has not ended, should it have been guessed finished.
+     */
     update(u) {
         const id = int(u?.AA);
         const status = int(u?.AI);
-        if (id === null || status !== EVENT_FINISHED || this.unwanted.has(id)) return false;
+        if (id === null || this.unwanted.has(id)) return false;
+        if (status === EVENT_LIVE) return this.heardLive(id, text(u.AB));
+        if (status !== EVENT_FINISHED) return false;
         const score = text(u.AB);
         if (!score) return false;
         const detail = text(u.AD) ?? score;
         const seen = { score, detail, periods: periodScores(detail), period: text(u.AF) };
         const known = this.live.get(id);
         this.live.delete(id); // announced: no need to wait for it to leave the live list
+        this.heard.delete(id);
         const result = this.results.get(id);
         if (!result) {
             const at = this.now();
@@ -264,6 +362,15 @@ export class ResultsBook {
         result.corrections++;
         this.change(result, seen);
         return true;
+    }
+
+    /** The socket's live update of a match: remembered (the newest first kept), and a guess that it had ended withdrawn. */
+    heardLive(id, score) {
+        const known = this.heard.get(id);
+        this.heard.delete(id); // re-inserted: the map stays in the order matches were last heard of
+        this.heard.set(id, { at: this.now(), score: score ?? known?.score ?? null });
+        if (this.heard.size > this.maxEvents) this.heard.delete(this.heard.keys().next().value);
+        return this.withdraw(id);
     }
 
     /** Names and kickoff of an event, as far as a match list said (`fallback`: what else is known of it). */
@@ -347,6 +454,10 @@ export class ResultsBook {
             }
         }
         for (const [id, e] of this.events) if ((e.kickoffMs ?? e.seenAt) < cutoff && !this.results.has(id)) this.events.delete(id);
+        for (const [id, h] of this.heard) { // in the order last heard of: the oldest first
+            if (now - h.at <= LIVE_MAX_AGE_MS) break;
+            this.heard.delete(id);
+        }
     }
 
     snapshot({ enabled }) {
@@ -366,7 +477,10 @@ export class ResultsBook {
             // The live list tracked: matches live now, results made from it and how many of those the socket confirmed or corrected
             live: { tracked: this.live.size, inferring: this.inferAfterMs !== null, inferred: this.inferred,
                 confirmed: this.inferredConfirmed, wrong: this.inferredWrong, waiting: results.filter((r) => r.inferred === true).length,
-                unannounced: this.unannounced },
+                unannounced: this.unannounced,
+                // Gone from the live list, not guessed: the socket covers them and has listened since - it will say how they ended
+                held: [...this.live.values()].filter((e) => e.held && e.missingSince !== null).length,
+                withdrawn: this.withdrawn, listening: this.gapSince() === null },
             keepHours: this.keepMs / 3_600_000,
             errors: this.errors,
             lastError: this.lastError && { ...this.lastError, at: iso(this.lastError.at) },
@@ -428,7 +542,7 @@ export class ResultsBook {
         const at = this.now();
         const body = JSON.stringify({
             savedAt: iso(at), seq: this.seq, results: [...this.results.values()],
-            live: [...this.live.values()].map(({ missingSince, ...e }) => e),
+            live: [...this.live.values()].map(({ missingSince, held, ...e }) => e),
         });
         fs.mkdirSync(path.dirname(this.file), { recursive: true });
         const tmp = `${this.file}.${process.pid}.tmp`;

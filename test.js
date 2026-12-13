@@ -1273,6 +1273,42 @@ async function mockNetworkOutage({ upstream, launch, direct, ports }) {
     check(health.session?.id > beforeDeaf
         && /the live list showed \d+ score changes that the session page's socket did not announce .* rebuilding the session page/.test(logSince(mark)),
     `session #${beforeDeaf} -> #${health.session?.id}; ${health.results?.live?.unannounced} score changes unannounced`);
+
+    section('matches leave the live list before they end: one the socket covers is held for its word, not guessed - until a gap');
+    const [J, K, L] = [33_200_006, 33_200_007, 33_200_008];
+    const updatesOf = (...list) => upstream.sendSocketText(`${JSON.stringify({ type: 1, target: 'ReceiveEventUpdates', arguments: [list, false] })}\x1e`);
+    const liveUpdate = (id, score) => ({ AA: id, AB: score, AD: score, AE: '70', AF: '2H', AH: true, AI: 2 });
+    const stillListed = [live(G, '3:0'), live(H, '1:1'), live(I, '1:3')];
+    upstream.setMeribetsLive([...stillListed, live(J, '1:0'), live(K, '0:0'), live(L, '2:2')]);
+    health = await waitFor((h) => h.results?.live?.tracked >= 6 && h.session?.websocket?.open?.length >= 1, 25_000);
+    updatesOf(liveUpdate(J, '1:0'), liveUpdate(K, '0:0')); // the page is subscribed to J and K - not to L
+    await sleep(1000);
+    upstream.setMeribetsLive(stillListed); // J, K and L leave the list - and play on
+    const talking = setInterval(() => updatesOf(liveUpdate(G, '3:0')), 1000); // the socket goes on, of another match
+    const inferredBefore = health.results?.live?.inferred ?? 0;
+    health = await waitFor((h) => h.results?.live?.held >= 2 && h.results.live.inferred > inferredBefore, 25_000);
+    check(health.results?.live?.held === 2 && (await resultOf(J)) === undefined && (await resultOf(K)) === undefined
+        && (await resultOf(L))?.inferred === true && health.results.live.listening === true,
+    `J and K, which the socket covers, are held (${health.results?.live?.held}), not guessed; L, which it never spoke of, is guessed; listening ${health.results?.live?.listening}`);
+    updatesOf({ AA: J, AB: '2:0', AD: '2:0 (1H 1:0, 2H 1:0)', AE: '90', AF: 'FT', AH: false, AI: 3 });
+    health = await waitFor((h) => h.results?.live?.held === 1, 10_000);
+    const j = await resultOf(J);
+    check(j?.inferred === false && j.score === '2:0' && health.results?.live?.held === 1,
+        `J ends as the socket says: ${j?.score}, inferred ${j?.inferred} - the list last showed 1:0`);
+    upstream.dropSockets(); // the socket that brings the updates closes: what ends now goes unheard
+    health = await waitFor((h) => h.results?.live?.listening === false, 10_000);
+    check(health.results?.live?.listening === false && health.results.live.held === 1 && (await resultOf(K)) === undefined,
+        `its socket closed: K is held still (${health.results?.live?.held}), waiting for the socket to come back`);
+    // The page rebuilt (WS_REOPEN_SEC), its socket talks again - of G, not of K: K may have ended in the gap
+    health = await waitFor((h) => h.results?.live?.held === 0 && h.results.live.inferred > inferredBefore + 1, 30_000);
+    const k = await resultOf(K);
+    check(k?.inferred === true && k.score === '0:0' && health.results?.live?.held === 0,
+        `then, the socket silent on K: K, which may have ended unheard, is guessed (${k?.score}, inferred ${k?.inferred}; listening ${health.results?.live?.listening})`);
+    clearInterval(talking);
+    upstream.setMeribetsLive([...stillListed, live(L, '2:3')]); // L shows up live again: it had not ended
+    health = await waitFor((h) => h.results?.live?.withdrawn >= 1, 25_000);
+    check(health.results?.live?.withdrawn === 1 && (await resultOf(L)) === undefined,
+        `L is listed live again: its guess is withdrawn (${health.results?.live?.withdrawn}), and it is no longer read`);
     check(!/uncaught|unhandled/i.test(proxy.log()), 'nothing uncaught in the log');
     return done();
 }

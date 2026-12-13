@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { EVENT_FINISHED, periodScores, ResultsBook, resultsSourceOf, unpackArgument } from '../results.js';
+import { EVENT_FINISHED, HOLD_MAX_MS, periodScores, ResultsBook, resultsSourceOf, SOCKET_GAP_MS, unpackArgument } from '../results.js';
 
 // Shapes as meribets sent them on 12 Dec 2026 (lc/AD009, pc/AD009/6046, pc/AD017/1, ReceiveEventUpdates).
 const KICKOFF = 1_797_091_200_000;
@@ -244,7 +244,8 @@ const liveEvent = (id, score, extra = {}) => ({
     AA: id, AB: 6046, AC: 1913, AD: 97117, AE: 2, AF: 3875, AG: 300773, AI: KICKOFF, AO: score, AQ: 'Foggia', AR: 'Team Altamura', AT: 'Serie C', ...extra,
 });
 const liveOf = (...events) => ({ Status: 1, Data: events });
-const inferring = { inferAfterMs: 80 * 60_000, confirmMs: 30_000 };
+// No wait for a socket to come back (gapWaitMs, tested below): with none heard, a match that leaves the list is guessed at once
+const inferring = { inferAfterMs: 80 * 60_000, confirmMs: 30_000, gapWaitMs: 0 };
 
 test('a live match that leaves the live list is a result - the score it last showed, marked inferred - once two lists agree', (t) => {
     const { b, tick } = book(t, inferring);
@@ -272,7 +273,9 @@ test('a live match that leaves the live list is a result - the score it last sho
     assert.deepEqual(changes, [1], 'the book says a result was made');
     assert.deepEqual(b.read({ inferred: false }).results, [], 'readers that want only the sure ones can leave it out');
     const snap = b.snapshot({ enabled: true });
-    assert.deepEqual(snap.live, { tracked: 0, inferring: true, inferred: 1, confirmed: 0, wrong: 0, waiting: 1, unannounced: 1 });
+    assert.deepEqual(snap.live, {
+        tracked: 0, inferring: true, inferred: 1, confirmed: 0, wrong: 0, waiting: 1, unannounced: 1, held: 0, withdrawn: 0, listening: false,
+    }, 'no socket heard at all: nothing to wait for');
 });
 
 test('inferring waits for the time after kickoff, needs a score, and is off when asked', (t) => {
@@ -325,8 +328,160 @@ test('the socket\'s message confirms or corrects an inferred result, and the boo
     const { results } = b.read({ since: 2 });
     assert.deepEqual(results.map((r) => [r.id, r.inferred, r.score, r.period, r.corrections, r.scoreSeenAt]),
         [[1, false, '2:1', 'FT', 0, null], [2, false, '2:0', 'FT', 0, null]], 'both come again, now sure');
-    assert.deepEqual(b.snapshot({ enabled: true }).live, { tracked: 0, inferring: true, inferred: 2, confirmed: 2, wrong: 1, waiting: 0, unannounced: 0 });
+    assert.deepEqual(b.snapshot({ enabled: true }).live, {
+        tracked: 0, inferring: true, inferred: 2, confirmed: 2, wrong: 1, waiting: 0, unannounced: 0, held: 0, withdrawn: 0, listening: true,
+    });
     assert.equal(b.takeSocket(updates([finished(1, '2:1', '2:1 (1H 1:0, 2H 1:1)')])), 0, 'the same message again changes nothing');
+});
+
+// -- what the socket covers: matches leave the live list before they end, so while it listens, its word is waited for ---
+
+const liveUpdate = (id, score) => ({ AA: id, AB: score, AD: score, AE: '70', AF: '2H', AH: true, AI: 2 });
+// A socket just listening holds every match for resumeGraceMs (below): these tests are about what comes after
+const settled = { ...inferring, resumeGraceMs: 0 };
+
+test('a match the socket covers is held, not guessed, while the socket listens - its own message ends it', (t) => {
+    const { b, tick } = book(t, settled);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '0:0')));
+    b.takeSocket(updates([liveUpdate(1, '1:0')])); // the socket covers match 1, not match 2
+    for (let i = 0; i < 2; i++) {
+        tick(40_000);
+        b.takeSocket(updates([liveUpdate(3, '0:0')])); // other matches keep it talking
+        b.takeApi('/lc/AD009', liveOf()); // both gone from the list - as matches on the site are, while they play on
+    }
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.inferred]), [[2, true]], 'match 2, which the socket never spoke of, is guessed');
+    assert.equal(b.live.has(1), true, 'match 1 is not: the socket would have said if it had ended');
+    let live = b.snapshot({ enabled: true }).live;
+    assert.deepEqual([live.held, live.listening, live.inferred], [1, true, 1]);
+    for (let i = 0; i < 20; i++) { // twenty minutes on, still gone from the list, the socket talking of other matches
+        tick(60_000);
+        b.takeSocket(updates([liveUpdate(3, '1:0')]));
+        b.takeApi('/lc/AD009', liveOf());
+    }
+    assert.equal(b.results.has(1), false, 'still held');
+    assert.equal(b.takeSocket(updates([finished(1, '1:1', '1:1 (1H 1:0, 2H 0:1)')])), 1, 'the socket says how it ended');
+    const r = b.read().results.find((x) => x.id === 1);
+    assert.deepEqual([r.score, r.inferred, r.period], ['1:1', false, 'FT'], "the real score - the list's last was 1:0");
+    live = b.snapshot({ enabled: true }).live;
+    assert.deepEqual([live.held, live.tracked, live.confirmed, live.wrong], [0, 0, 0, 0], 'no guess was made, so none was wrong');
+});
+
+test('after a gap in what the socket heard - its socket closed, a long silence - a match that left the list is guessed', (t) => {
+    const { b, tick } = book(t, settled);
+    const start = KICKOFF + 2 * 3_600_000;
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '0:0')));
+    tick(5_000);
+    b.takeSocket(updates([liveUpdate(1, '2:0'), liveUpdate(2, '0:0')])); // the socket is ahead of the list: 2:0
+    b.socketGap(); // proxy.js: the socket that brings the updates closed
+    assert.equal(b.snapshot({ enabled: true }).live.listening, false);
+    tick(20_000);
+    b.takeSocket(updates([liveUpdate(2, '0:0')])); // a new socket: match 2 is live; match 1 is never spoken of again
+    for (let i = 0; i < 2; i++) {
+        tick(40_000);
+        b.takeSocket(updates([liveUpdate(3, '0:0')]));
+        b.takeApi('/lc/AD009', liveOf());
+    }
+    const [r] = b.read().results;
+    assert.deepEqual([r.id, r.score, r.inferred, r.scoreSeenAt], [1, '2:0', true, new Date(start + 5_000).toISOString()],
+        "match 1 was last live before the gap: its end may have gone unheard - guessed, with the socket's newer score");
+    assert.equal(b.snapshot({ enabled: true }).live.held, 1, 'match 2 was heard of after it: held');
+    tick(SOCKET_GAP_MS + 1_000); // and now nothing comes at all for as long as a gap
+    b.takeApi('/lc/AD009', liveOf());
+    assert.deepEqual(b.read().results.map((x) => x.id), [1, 2], 'the silence is a gap: match 2 is guessed too');
+    assert.equal(b.snapshot({ enabled: true }).live.listening, false);
+});
+
+test('after a gap, the socket listening again has resumeGraceMs to speak of a match before it is guessed - a restart is one', (t) => {
+    const { b, tick } = book(t, inferring); // two minutes
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '0:0')));
+    b.takeSocket(updates([liveUpdate(1, '1:0'), liveUpdate(2, '0:0')]));
+    b.socketGap(); // its socket closed (or the proxy restarted: a new book hears nothing at first)
+    tick(10_000);
+    b.takeSocket(updates([liveUpdate(3, '0:0')])); // listening again - of another match so far
+    for (let i = 0; i < 2; i++) {
+        tick(40_000);
+        b.takeApi('/lc/AD009', liveOf()); // 1 and 2 gone from the list, last live before the gap
+    }
+    assert.deepEqual(b.read().results, [], 'within the grace: neither is guessed yet');
+    assert.equal(b.snapshot({ enabled: true }).live.held, 2);
+    b.takeSocket(updates([liveUpdate(1, '1:1')])); // the socket speaks of match 1: it plays on
+    for (let i = 0; i < 2; i++) {
+        tick(40_000);
+        b.takeSocket(updates([liveUpdate(3, '0:0')]));
+        b.takeApi('/lc/AD009', liveOf());
+    }
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.score, r.inferred]), [[2, '0:0', true]],
+        'the grace is over: match 2, never spoken of again, may have ended in the gap - guessed; match 1 is held');
+    assert.equal(b.snapshot({ enabled: true }).live.held, 1);
+});
+
+test('in a gap, a match that leaves the list waits gapWaitMs for the socket to come back - from the start, or its socket closing', (t) => {
+    const { b, tick } = book(t, { ...inferring, gapWaitMs: 10 * 60_000 }); // and two minutes' grace
+    // A new book - the proxy just started - has heard nothing yet: a gap since its start
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '0:0'), liveEvent(3, '2:2')));
+    for (let i = 0; i < 3; i++) {
+        tick(40_000);
+        b.takeApi('/lc/AD009', liveOf(liveEvent(3, '2:2'))); // 1 and 2 gone from the list
+    }
+    assert.deepEqual(b.read().results, [], 'no socket heard yet: it is waited for');
+    let live = b.snapshot({ enabled: true }).live;
+    assert.deepEqual([live.held, live.listening], [2, false]);
+    b.takeSocket(updates([liveUpdate(1, '1:1')])); // the socket is up: match 1 plays on; of match 2 it says nothing
+    for (let i = 0; i < 4; i++) {
+        tick(40_000);
+        b.takeSocket(updates([liveUpdate(3, '2:2')]));
+        b.takeApi('/lc/AD009', liveOf(liveEvent(3, '2:2')));
+    }
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.score, r.inferred]), [[2, '0:0', true]],
+        'the grace over, match 2 - which ended before the socket was up, unheard - is guessed; match 1 is held');
+    b.socketGap(); // the socket closes, and does not come back
+    for (let i = 1; i <= 11; i++) {
+        tick(60_000);
+        b.takeApi('/lc/AD009', liveOf(liveEvent(3, '2:2')));
+        if (i < 10) assert.equal(b.results.has(1), false, `match 1 waits for the socket: ${i} min into the gap`);
+    }
+    const r = b.read().results.find((x) => x.id === 1);
+    assert.deepEqual([r?.score, r?.inferred], ['1:1', true], "ten minutes without it: guessed, with the socket's last word on it");
+    live = b.snapshot({ enabled: true }).live;
+    assert.deepEqual([live.held, live.listening, live.inferred], [0, false, 2]);
+});
+
+test('a held match the socket says nothing of for HOLD_MAX_MS is guessed after all', (t) => {
+    const { b, tick } = book(t, inferring);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0')));
+    b.takeSocket(updates([liveUpdate(1, '1:0')]));
+    const minutes = HOLD_MAX_MS / 60_000;
+    for (let i = 1; i <= minutes; i++) {
+        tick(60_000);
+        b.takeSocket(updates([liveUpdate(3, '0:0')])); // the socket goes on, of other matches
+        b.takeApi('/lc/AD009', liveOf());
+        if (i < minutes) assert.equal(b.results.has(1), false, `held at minute ${i}`);
+    }
+    const [r] = b.read().results;
+    assert.deepEqual([r.id, r.score, r.inferred], [1, '1:0', true], 'its last score, marked as a guess: nothing is lost');
+});
+
+test('a guess whose match is live again is withdrawn - by the live list, or by the socket - and the match tracked again', (t) => {
+    const { b, tick } = book(t, inferring);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '1:0'), liveEvent(2, '0:0')));
+    for (let i = 0; i < 2; i++) {
+        tick(40_000);
+        b.takeApi('/lc/AD009', liveOf());
+    }
+    assert.deepEqual(b.read().results.map((r) => r.id), [1, 2], 'both guessed: no socket spoke of them');
+    tick(60_000);
+    b.takeApi('/lc/AD009', liveOf(liveEvent(1, '2:0')));
+    assert.deepEqual(b.read().results.map((r) => r.id), [2], 'match 1 is listed live again: its guess goes');
+    assert.equal(b.live.get(1).score, '2:0');
+    assert.equal(b.takeSocket(updates([liveUpdate(2, '0:1')])), 1, 'the socket says match 2 is live: its guess goes too');
+    assert.deepEqual(b.read().results, []);
+    assert.equal(b.live.has(2), true, 'tracked again');
+    assert.equal(b.snapshot({ enabled: true }).live.withdrawn, 2);
+    assert.equal(b.takeSocket(updates([finished(1, '2:1', '2:1'), finished(2, '0:1', '0:1')])), 2);
+    assert.deepEqual(b.read().results.map((r) => [r.id, r.score, r.inferred]), [[1, '2:1', false], [2, '0:1', false]],
+        'they end as the socket says: the real results, by the same ids');
+    assert.equal(b.live.size, 0);
+    assert.equal(b.takeSocket(updates([liveUpdate(1, '2:1')])), 0, 'a late live update changes no sure result');
 });
 
 test('score changes in the live list that no socket message announced are counted - a deaf socket shows that way', (t) => {
