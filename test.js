@@ -9,6 +9,8 @@
 //                               (MOCK_SITE_PORT) with its WebSocket match feed, a cross-origin API and forward proxies, plus its own proxy.js instances on
 //                               spare ports (from MOCK_PORT_BASE, 18300), and runs every check - including the ones that need
 //                               control over upstream: proxy benching, the 403 backoff sequence, cookies across restarts.
+//                               Its proxies end with it, their Chrome and its profile folders too - also when the run is cut
+//                               short (Ctrl+C, SIGTERM): test/support/proxy-process.js.
 //   node test.js --mock --only feed   only the mock scenarios whose name contains "feed" (e.g. backoff, pool, persistence)
 //   node test.js --discover     runs scripts/discover.js against the live target and prints the candidate endpoints;
 //                               never fails. Other options go to the script (--min-kb 5, --wait-ms 15000).
@@ -24,7 +26,9 @@ import {
     FEED_LEAGUES, FEED_MATCHES, MERIBETS_API_PATH, MERIBETS_FOOTBALL, MERIBETS_FOOTBALL_MATCHES, MERIBETS_LIVE_MATCH, MERIBETS_ODDS_BATCH,
     MERIBETS_OTHER_MATCHES, MERIBETS_POPULAR_FORM, MERIBETS_TEAM, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
 } from './test/support/mock-upstream.js';
-import { cleanEnv, startProcess } from './test/support/proxy-process.js';
+import {
+    chromeOf, chromeProfiles, cleanEnv, crashHandlers, killAll, killChrome, profilesLeft, startProcess,
+} from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const ARGS = process.argv.slice(2);
@@ -132,6 +136,7 @@ const hasCacheRule = (health, endpoint) => (health.cache?.rules ?? []).some((r) 
  * Runs scripts/discover.js. With `env`: those settings instead of this shell's and proxy.env, and stdout
  * (its --json result) captured; without: everything passes through to this console.
  */
+const discoverRuns = new Set(); // scripts/discover.js runs going on: told to close their Chrome if the test run is cut short
 function runDiscover(args, env = null) {
     return new Promise((resolve) => {
         const child = spawn(process.execPath, [path.join(ROOT, 'scripts', 'discover.js'), ...args], {
@@ -139,10 +144,11 @@ function runDiscover(args, env = null) {
             env: env ? cleanEnv(env) : process.env,
             stdio: ['ignore', env ? 'pipe' : 'inherit', 'inherit'],
         });
+        discoverRuns.add(child);
         let out = '';
         child.stdout?.on('data', (chunk) => { out += chunk; });
-        child.on('error', (err) => resolve({ code: null, out, error: err.message }));
-        child.on('close', (code) => resolve({ code, out }));
+        child.on('error', (err) => { discoverRuns.delete(child); resolve({ code: null, out, error: err.message }); });
+        child.on('close', (code) => { discoverRuns.delete(child); resolve({ code, out }); });
     });
 }
 
@@ -355,6 +361,9 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
     const c = client(proxy.url);
     const health = await waitForReady(c);
     if (!check(Boolean(health), 'proxy warmed up against the fake meribets.com')) return proxy.kill();
+    // How the run ends each proxy's Chrome with it (test/support/proxy-process.js): by the mark on its command line
+    const browsers = process.platform === 'win32' ? null : chromeOf(ports.instances[0]);
+    if (browsers) check(browsers.length === 1, `the test run finds the proxy's Chrome by its mark (${browsers.length} browser process)`);
     check(health.target?.homeUrl === homeUrl && health.target?.apiBase === direct.TARGET_ORIGIN,
         `/health target: sessions load ${health.target?.homeUrl}, API base ${health.target?.apiBase}`);
     check(health.feed?.state === 'off',
@@ -1710,6 +1719,23 @@ async function runMock() {
         fs.rmSync(tmp, { recursive: true, force: true });
         throw new Error(`${err.message} - choose other ports with MOCK_SITE_PORT / MOCK_PORT_BASE`);
     }
+    // A run cut short - Ctrl+C, a kill, an error that ends this script - must not leave its proxies running, nor their
+    // Chrome (test/support/proxy-process.js); scripts/discover.js closes its own on SIGINT.
+    const profilesBefore = new Set(chromeProfiles());
+    const handlersBefore = new Set(crashHandlers());
+    const endAll = () => {
+        killAll();
+        killChrome(ports.instances);
+        for (const child of discoverRuns) child.kill('SIGINT');
+    };
+    for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+        process.once(signal, () => {
+            console.log(`\n${signal}: ending the proxies this run started, and their Chrome - logs in ${tmp}`);
+            endAll();
+            process.exit(code);
+        });
+    }
+    process.once('exit', endAll);
     const started = [];
     const launch = (name, port, env, opts = {}) => {
         const proc = startProcess({ root: ROOT, port, env: { STATE_DIR: path.join(tmp, name), ...env }, logFile: path.join(tmp, `${name}.log`), ...opts });
@@ -1743,7 +1769,18 @@ async function runMock() {
             upstream.state.proxies.forEach((_, i) => upstream.setProxyMode(i, 'ok'));
         }
     } finally {
-        for (const proc of started) proc.kill();
+        killAll(); // each instance's kill() ends its Chrome too
+        section('cleanup');
+        const left = chromeOf(ports.instances);
+        if (!check(!left.length, `no Chrome left running by the ${started.length} proxies this run started${left.length
+            ? ` (${left.length}: pid ${left.map((p) => p.pid).join(', ')})` : ''}`)) killChrome(ports.instances);
+        const leftDirs = profilesLeft(profilesBefore);
+        check(!leftDirs.length, `no browser profile folder of this run left in the temp folder${leftDirs.length
+            ? ` (${leftDirs.length}: ${leftDirs.slice(0, 3).join(', ')}${leftDirs.length > 3 ? ', ...' : ''})` : ''}`);
+        const newHandlers = () => crashHandlers().filter((pid) => !handlersBefore.has(pid));
+        for (const until = Date.now() + 10_000; Date.now() < until && newHandlers().length;) await sleep(250);
+        const handlers = newHandlers();
+        check(!handlers.length, `the crash handlers of the run's Chrome exited with it${handlers.length ? ` (still running: pid ${handlers.join(', ')})` : ''}`);
         await upstream.close();
         if (!failures) fs.rmSync(tmp, { recursive: true, force: true });
         else console.log(`\nLogs kept in ${tmp}`);
